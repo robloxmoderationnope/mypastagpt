@@ -1,0 +1,2907 @@
+--[[
+    EUPHORIA // IRIS FRONTEND
+    Version: 2.2.7
+
+    A local client-side Euphoria-style active-ragdoll approximation for the
+    user's ReanimateAlignEngine FakeRig (R6 only). The original engine source
+    is NOT modified. This file embeds the physics controller and uses the
+    official SirMallard/Iris immediate-mode GUI package for all UI.
+
+    EXECUTOR SETUP
+    --------------
+    1. Run this file from a client executor with loadstring and HTTP access.
+    2. Iris is fetched from the official SirMallard/Iris source and loaded as
+       a virtual ModuleScript package. No ReplicatedStorage ModuleScript is
+       required. The source loader preserves Iris's module hierarchy so its
+       native require(script.Parent.Types) pattern continues to work.
+    3. If ReanimateAlignEngine is not already running, this script downloads
+       it from the user's GitHub raw URL and starts it.
+
+    IMPORTANT
+    ---------
+    This is not Rockstar's proprietary Euphoria system. It approximates some
+    visible behaviours with real R6 Motor6D-to-AlignPosition pivot replacement,
+    physical material, angular damping, optional soft balance assistance,
+    contact/impact response,
+    and recovery controls. Contact events are real source-R6 BasePart.Touched events,
+    not the game's damage or kill event. It is local client physics; server
+    replication and network ownership are not guaranteed. The normal PlayerModule
+    movement actions are disabled while ragdolled and restored on recovery.
+
+    CONTROLS
+    --------
+    R = toggle ragdoll, T = recover, F6 = show/hide Iris window.
+]]
+
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local ContextActionService = game:GetService("ContextActionService")
+
+local LocalPlayer = Players.LocalPlayer
+assert(LocalPlayer, "Euphoria requires a LocalPlayer")
+
+-- Most executors provide getgenv(); fall back to _G for compatible clients.
+local GLOBAL_ENV = (type(getgenv) == "function" and getgenv()) or _G
+local engineStartedByThisFrontend = false
+
+-- Clean up the previous frontend/controller on re-execution.
+local previousFrontend = rawget(GLOBAL_ENV, "EuphoriaIris") or rawget(_G, "EuphoriaIris")
+if type(previousFrontend) == "table" and type(previousFrontend.Close) == "function" then
+    pcall(function() previousFrontend.Close() end)
+end
+
+local ENGINE_URL = "https://raw.githubusercontent.com/robloxmoderationnope/mypastagpt/refs/heads/main/ReanimateAlignEngine.lua?v=1.1.2"
+local REQUIRED_ENGINE_VERSION = "1.1.2"
+local executorHttpGet
+
+local function versionAtLeast(current, required)
+    local function parts(value)
+        local major, minor, patch = tostring(value or ""):match("^(%d+)%.(%d+)%.(%d+)$")
+        if not major then return nil end
+        return tonumber(major), tonumber(minor), tonumber(patch)
+    end
+    local c1, c2, c3 = parts(current)
+    local r1, r2, r3 = parts(required)
+    if not c1 or not r1 then return false end
+    if c1 ~= r1 then return c1 > r1 end
+    if c2 ~= r2 then return c2 > r2 end
+    return c3 >= r3
+end
+
+local function resolveEngine()
+    -- Executors may expose getgenv() and _G as separate tables. Inspect BOTH
+    -- before downloading anything, otherwise a stale getgenv reference could
+    -- cause a perfectly healthy _G engine to be shut down by a second copy.
+    local candidates, seen = {}, {}
+    for _, environment in ipairs({GLOBAL_ENV, _G}) do
+        local candidate = rawget(environment, "ReanimateAlignEngine")
+        if type(candidate) == "table" and not seen[candidate] then
+            seen[candidate] = true
+            table.insert(candidates, candidate)
+        end
+    end
+
+    -- Prefer an already-ready engine immediately.
+    for _, candidate in ipairs(candidates) do
+        if type(candidate.IsReady) == "function" then
+            local ok, ready = pcall(function() return candidate:IsReady() end)
+            if ok and ready and versionAtLeast(candidate.version, REQUIRED_ENGINE_VERSION) then
+                pcall(function() rawset(GLOBAL_ENV, "ReanimateAlignEngine", candidate) end)
+                pcall(function() rawset(_G, "ReanimateAlignEngine", candidate) end)
+                return candidate
+            end
+        end
+    end
+
+    -- If an engine is genuinely still initializing, give it time to finish.
+    for _, candidate in ipairs(candidates) do
+        if type(candidate.WaitUntilReady) == "function" then
+            local ok, ready = pcall(function() return candidate:WaitUntilReady(8) end)
+            if ok and ready and versionAtLeast(candidate.version, REQUIRED_ENGINE_VERSION) then
+                pcall(function() rawset(GLOBAL_ENV, "ReanimateAlignEngine", candidate) end)
+                pcall(function() rawset(_G, "ReanimateAlignEngine", candidate) end)
+                return candidate
+            end
+        end
+    end
+
+    -- Retire stale engine instances (for example v1.1.0 with the old picker)
+    -- before loading the updated v1.1.2 from the user's raw GitHub URL.
+    for _, candidate in ipairs(candidates) do
+        if type(candidate.Shutdown) == "function" then
+            pcall(function() candidate:Shutdown() end)
+        end
+    end
+
+    assert(type(loadstring) == "function", "loadstring is unavailable; start ReanimateAlignEngine manually first")
+    local source
+    local downloadOk, downloadResult = pcall(function()
+        return executorHttpGet(ENGINE_URL)
+    end)
+    assert(downloadOk and type(downloadResult) == "string" and #downloadResult > 0,
+        "Could not download ReanimateAlignEngine from GitHub: " .. tostring(downloadResult))
+    source = downloadResult
+
+    local compile, compileError = loadstring(source)
+    assert(type(compile) == "function", "ReanimateAlignEngine compile failed: " .. tostring(compileError))
+    local ok, engineOrError = pcall(compile)
+    assert(ok and type(engineOrError) == "table", "ReanimateAlignEngine execution failed: " .. tostring(engineOrError))
+    local engine = engineOrError
+    engineStartedByThisFrontend = true
+    assert(versionAtLeast(engine.version, REQUIRED_ENGINE_VERSION),
+        "Downloaded ReanimateAlignEngine is too old. Update ReanimateAlignEngine.lua on GitHub to v" .. REQUIRED_ENGINE_VERSION)
+    pcall(function() rawset(GLOBAL_ENV, "ReanimateAlignEngine", engine) end)
+    pcall(function() rawset(_G, "ReanimateAlignEngine", engine) end)
+
+    if type(engine.WaitUntilReady) == "function" then
+        local ready, reason = engine:WaitUntilReady(15)
+        assert(ready, "ReanimateAlignEngine did not become ready: " .. tostring(reason))
+    end
+    return engine
+end
+
+--[[
+    Executor-compatible official Iris loader.
+
+    The upstream library is a multi-module Rojo package. Simply compiling
+    lib/init.lua with loadstring breaks its `require(script.Types)` calls.
+    This loader creates a small virtual ModuleScript tree and overrides
+    `require` only inside downloaded Iris modules. Iris itself is unmodified.
+
+    Upstream project: https://github.com/SirMallard/Iris
+    Version: v2.5.1 (falls back to main if the tag is unavailable)
+    License: MIT; upstream license remains with the upstream project.
+]]
+local function isUsableSource(body)
+    return type(body) == "string"
+        and #body > 100
+        and not body:lower():find("<html", 1, true)
+        and not body:find("404: Not Found", 1, true)
+        and not body:find("Not Found", 1, true)
+end
+
+executorHttpGet = function(url)
+    local ok, body = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if ok and isUsableSource(body) then
+        return body
+    end
+
+    local requestFunction = rawget(GLOBAL_ENV, "request")
+        or rawget(GLOBAL_ENV, "http_request")
+        or rawget(_G, "request")
+        or rawget(_G, "http_request")
+
+    local synLibrary = rawget(GLOBAL_ENV, "syn") or rawget(_G, "syn")
+    if type(requestFunction) ~= "function" and type(synLibrary) == "table" then
+        requestFunction = synLibrary.request
+    end
+
+    if type(requestFunction) == "function" then
+        local requestOk, response = pcall(requestFunction, {
+            Url = url,
+            Method = "GET",
+        })
+        if requestOk and type(response) == "table" then
+            local statusCode = tonumber(response.StatusCode or response.Status or 200) or 200
+            local responseBody = response.Body or response.body
+            if statusCode >= 200 and statusCode < 300 and isUsableSource(responseBody) then
+                return responseBody
+            end
+        end
+    end
+
+    error("HTTP GET failed for " .. url .. ": " .. tostring(body), 2)
+end
+
+local function makeIrisNode(name, path, parent, className)
+    local node = {
+        Name = name,
+        Parent = parent,
+        ClassName = className or "ModuleScript",
+        _irisNode = true,
+        _path = path,
+        _children = {},
+    }
+
+    local methods = {}
+    function methods:IsA(wanted)
+        return wanted == self.ClassName or wanted == "Instance"
+    end
+    function methods:GetChildren()
+        local result = {}
+        for _, child in pairs(self._children) do
+            table.insert(result, child)
+        end
+        return result
+    end
+    function methods:FindFirstChild(childName, recursive)
+        local direct = self._children[childName]
+        if direct then return direct end
+        if recursive then
+            for _, child in pairs(self._children) do
+                local found = child:FindFirstChild(childName, true)
+                if found then return found end
+            end
+        end
+        return nil
+    end
+    function methods:WaitForChild(childName)
+        local child = self._children[childName]
+        assert(child, "Iris virtual module not found: " .. tostring(childName))
+        return child
+    end
+    function methods:GetFullName()
+        if self.Parent then
+            return self.Parent:GetFullName() .. "." .. self.Name
+        end
+        return self.Name
+    end
+
+    return setmetatable(node, {
+        __index = function(self, key)
+            local method = methods[key]
+            if method then return method end
+            local child = self._children[key]
+            if child then return child end
+            return rawget(self, key)
+        end,
+        __tostring = function(self)
+            return self:GetFullName()
+        end,
+    })
+end
+
+local function buildIrisVirtualTree()
+    local root = makeIrisNode("Iris", "init.lua", nil, "ModuleScript")
+
+    local rootModules = {
+        {"API", "API.lua"},
+        {"Internal", "Internal.lua"},
+        {"PubTypes", "PubTypes.lua"},
+        {"Types", "Types.lua"},
+        {"WidgetTypes", "WidgetTypes.lua"},
+        {"config", "config.lua"},
+        {"demoWindow", "demoWindow.lua"},
+    }
+    for _, record in ipairs(rootModules) do
+        root._children[record[1]] = makeIrisNode(record[1], record[2], root, "ModuleScript")
+    end
+
+    local widgets = makeIrisNode("widgets", "widgets/init.lua", root, "ModuleScript")
+    root._children.widgets = widgets
+
+    local widgetModules = {
+        "Button", "Checkbox", "Combo", "Format", "Image", "Input", "Menu",
+        "Plot", "RadioButton", "Root", "Tab", "Table", "Text", "Tree", "Window",
+    }
+    for _, name in ipairs(widgetModules) do
+        widgets._children[name] = makeIrisNode(name, "widgets/" .. name .. ".lua", widgets, "ModuleScript")
+    end
+
+    return root
+end
+
+local function resolveIris()
+    local cached = rawget(GLOBAL_ENV, "Iris") or rawget(_G, "Iris")
+    local cachedVersion = type(cached) == "table" and cached.Internal and cached.Internal._version
+    if type(cached) == "table" and type(cached.Init) == "function"
+        and type(cached.Window) == "function" and type(cached.SliderNum) == "function"
+        and tostring(cachedVersion) == "2.5.1"
+        and not (cached.Internal and cached.Internal._shutdown == true) then
+        return cached
+    end
+
+    local compile = loadstring
+    assert(type(compile) == "function", "This executor must provide loadstring to load the official Iris package.")
+
+    local root = buildIrisVirtualTree()
+    local moduleCache = {}
+    local moduleLoading = {}
+    local sourceCache = rawget(GLOBAL_ENV, "__EUPHORIA_IRIS_SOURCE_CACHE")
+    if type(sourceCache) ~= "table" then
+        sourceCache = {}
+        pcall(function() rawset(GLOBAL_ENV, "__EUPHORIA_IRIS_SOURCE_CACHE", sourceCache) end)
+    end
+
+    local refs = {"v2.5.1", "main"}
+    local activeRef = nil
+
+    local function getModuleSource(relativePath)
+        -- Choose one complete upstream ref on the first module, then keep the
+        -- entire package pinned to it. Never mix v2.5.1 files with main files.
+        if activeRef then
+            local cachedSource = sourceCache[activeRef .. "/" .. relativePath]
+            if type(cachedSource) == "string" then
+                return cachedSource
+            end
+            local url = "https://raw.githubusercontent.com/SirMallard/Iris/" .. activeRef .. "/lib/" .. relativePath
+            local ok, result = pcall(executorHttpGet, url)
+            if ok and isUsableSource(result) then
+                sourceCache[activeRef .. "/" .. relativePath] = result
+                return result
+            end
+            error("Unable to download Iris " .. activeRef .. " module '" .. relativePath .. "': " .. tostring(result), 2)
+        end
+
+        local errors = {}
+        for _, ref in ipairs(refs) do
+            local key = ref .. "/" .. relativePath
+            if type(sourceCache[key]) == "string" then
+                activeRef = ref
+                return sourceCache[key]
+            end
+
+            local url = "https://raw.githubusercontent.com/SirMallard/Iris/" .. ref .. "/lib/" .. relativePath
+            local ok, result = pcall(executorHttpGet, url)
+            if ok and isUsableSource(result) then
+                sourceCache[key] = result
+                activeRef = ref
+                return result
+            end
+            table.insert(errors, ref .. ": " .. tostring(result))
+        end
+        error("Unable to download official Iris module '" .. relativePath .. "'. " .. table.concat(errors, " | "), 2)
+    end
+
+    local function irisRequire(target)
+        if type(target) ~= "table" or target._irisNode ~= true then
+            return require(target)
+        end
+        if moduleCache[target] ~= nil then
+            return moduleCache[target]
+        end
+        if moduleLoading[target] then
+            error("Circular Iris module dependency at " .. target:GetFullName(), 2)
+        end
+
+        moduleLoading[target] = true
+        local source = getModuleSource(target._path)
+        -- The two locals shadow Roblox's real `script` and `require` only
+        -- inside the upstream module. All other globals remain executor globals.
+        local wrappedSource = "local script, require = ...\n" .. source
+        local chunk, compileError = compile(wrappedSource, "@SirMallard/Iris/" .. target._path)
+        if type(chunk) ~= "function" then
+            moduleLoading[target] = nil
+            error("Iris compile error in " .. target._path .. ": " .. tostring(compileError), 2)
+        end
+
+        local ok, result = pcall(chunk, target, irisRequire)
+        moduleLoading[target] = nil
+        if not ok then
+            error("Iris module execution failed in " .. target._path .. ": " .. tostring(result), 2)
+        end
+        moduleCache[target] = result == nil and false or result
+        return result
+    end
+
+    local iris = irisRequire(root)
+    assert(type(iris) == "table" and type(iris.Init) == "function"
+        and type(iris.Window) == "function" and type(iris.SliderNum) == "function",
+        "Official Iris package loaded but its public API is incomplete.")
+
+    pcall(function() rawset(GLOBAL_ENV, "Iris", iris) end)
+    pcall(function() rawset(_G, "Iris", iris) end)
+    return iris
+end
+
+local Iris = resolveIris()
+
+local function canHostIris(parent)
+    if typeof(parent) ~= "Instance" then return false end
+    local ok, result = pcall(function()
+        return parent:IsA("BasePlayerGui") or parent:IsA("GuiBase2d")
+    end)
+    return ok and result == true
+end
+
+local function resolveIrisParent()
+    -- Prefer the executor's hidden UI container, but only when it is a valid
+    -- Iris parent. Some executors return an ordinary Folder from gethui().
+    if type(gethui) == "function" then
+        local ok, parent = pcall(gethui)
+        if ok and canHostIris(parent) then
+            return parent
+        end
+    end
+
+    if canHostIris(CoreGui) then
+        return CoreGui
+    end
+
+    local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+    assert(canHostIris(playerGui), "No valid GUI parent found for Iris (gethui/CoreGui/PlayerGui).")
+    return playerGui
+end
+
+local reanimatealignengine = resolveEngine()
+local ready, readyError = reanimatealignengine:WaitUntilReady(15)
+assert(ready, "ReanimateAlignEngine is not ready: " .. tostring(readyError))
+local initialEngineMirrorEnabled = reanimatealignengine.playerMirrorEnabled == true
+    or reanimatealignengine._playerMirrorEnabled == true
+local initialEngineAutoMirror = reanimatealignengine.autoMirror
+
+local EuphoriaRagdoll = (function()
+local EuphoriaRagdoll = {}
+EuphoriaRagdoll.__index = EuphoriaRagdoll
+
+local LOCAL_PLAYER = LocalPlayer
+
+local JOINTS = {
+    { key = "Root",          motor = "RootJoint",       part0 = "HumanoidRootPart", part1 = "Torso" },
+    { key = "Neck",          motor = "Neck",            part0 = "Torso", part1 = "Head" },
+    { key = "RightShoulder", motor = "Right Shoulder",  part0 = "Torso", part1 = "Right Arm" },
+    { key = "LeftShoulder",  motor = "Left Shoulder",   part0 = "Torso", part1 = "Left Arm" },
+    { key = "RightHip",      motor = "Right Hip",       part0 = "Torso", part1 = "Right Leg" },
+    { key = "LeftHip",       motor = "Left Hip",        part0 = "Torso", part1 = "Left Leg" },
+}
+
+-- R6 has six articulated joints. Keep each pivot inside an approximate
+-- anatomical range instead of allowing the limbs to rotate without limits.
+local JOINT_LIMITS = {
+    Root = {upper = 30, twistLower = -25, twistUpper = 25},
+    Neck = {upper = 38, twistLower = -45, twistUpper = 45},
+    RightShoulder = {upper = 105, twistLower = -90, twistUpper = 90},
+    LeftShoulder = {upper = 105, twistLower = -90, twistUpper = 90},
+    RightHip = {upper = 75, twistLower = -45, twistUpper = 45},
+    LeftHip = {upper = 75, twistLower = -45, twistUpper = 45},
+}
+
+local JOINT_ALIASES = {
+    Root = "RootJoint",
+    RootJoint = "RootJoint",
+    Neck = "Neck",
+    RightArm = "Right Shoulder",
+    RightShoulder = "Right Shoulder",
+    ["Right Shoulder"] = "Right Shoulder",
+    LeftArm = "Left Shoulder",
+    LeftShoulder = "Left Shoulder",
+    ["Left Shoulder"] = "Left Shoulder",
+    RightLeg = "Right Hip",
+    RightHip = "Right Hip",
+    ["Right Hip"] = "Right Hip",
+    LeftLeg = "Left Hip",
+    LeftHip = "Left Hip",
+    ["Left Hip"] = "Left Hip",
+}
+
+local DEFAULTS = {
+    -- Physics material / body feel
+    Density = 0.78,
+    Friction = 0.9,
+    Elasticity = 0.0,
+    JointFriction = 18, -- global angular damping; 18 ~= old FakeBodyEngine default
+    JointForce = 18000,
+    JointMaxVelocity = 35,
+    JointResponsiveness = 22,
+    MassScale = 1.0,
+    NeckProtection = true,
+    NeckProtectionMultiplier = 1.65,
+
+    -- Active-ragdoll approximation: temporary impact reflexes.
+    ReflexEnabled = true,
+    ReflexStrength = 0.65,
+    ReflexDuration = 0.55,
+    ReflexFrictionBoost = 2.0,
+    ImpactAbsorption = 0.12,
+
+    -- Euphoria-like low-strength upright assistance
+    SelfRight = false,
+    BalanceTorque = 1800,
+    BalanceResponsiveness = 3.0,
+    BalanceMaxAngularVelocity = 5,
+
+    -- Motion / impact
+    InheritVelocity = 1.0,
+    ImpactThreshold = 22,
+    ImpactCooldown = 0.25,
+    AutoRecover = false,
+    AutoRecoverDelay = 8,
+
+    -- Presentation / runtime
+    Visible = false,
+    HideSourceCharacter = false,
+    Collisions = true,
+    -- Executor-only helper from ReanimateAlignEngine; increases the local
+    -- physics simulation radius while ragdolled when sethiddenproperty exists.
+    UseSimulationRadius = true,
+    ShowDebug = false,
+    Hotkeys = true,
+}
+
+local PARAMETER_LIMITS = {
+    Density = {0.1, 5},
+    Friction = {0, 2},
+    Elasticity = {0, 1},
+    JointFriction = {0, 600},
+    JointForce = {1000, 100000},
+    JointMaxVelocity = {5, 120},
+    JointResponsiveness = {1, 80},
+    MassScale = {0.2, 4},
+    NeckProtectionMultiplier = {1, 4},
+    ReflexStrength = {0, 1.5},
+    ReflexDuration = {0.05, 2},
+    ReflexFrictionBoost = {0, 4},
+    ImpactAbsorption = {0, 0.65},
+    BalanceTorque = {0, 15000},
+    BalanceResponsiveness = {0, 20},
+    BalanceMaxAngularVelocity = {0.5, 30},
+    InheritVelocity = {0, 2.5},
+    ImpactThreshold = {2, 100},
+    ImpactCooldown = {0.05, 2},
+    AutoRecoverDelay = {0.5, 60},
+}
+
+local PRESETS = {
+    Soft = {
+        JointFriction = 5,
+        Friction = 0.45,
+        Elasticity = 0.01,
+        JointForce = 24000, JointMaxVelocity = 45, JointResponsiveness = 18,
+        SelfRight = false,
+        BalanceTorque = 500,
+        ReflexEnabled = true, ReflexStrength = 0.35,
+        ReflexDuration = 0.35, ReflexFrictionBoost = 1.0, ImpactAbsorption = 0.06,
+    },
+    Normal = {
+        JointFriction = 18,
+        Friction = 0.9,
+        Elasticity = 0.0,
+        JointForce = 18000, JointMaxVelocity = 35, JointResponsiveness = 22,
+        SelfRight = false,
+        BalanceTorque = 1800,
+        ReflexEnabled = true, ReflexStrength = 0.55,
+        ReflexDuration = 0.45, ReflexFrictionBoost = 1.7, ImpactAbsorption = 0.10,
+    },
+    Euphoria = {
+        JointFriction = 32,
+        Friction = 0.8,
+        Elasticity = 0.015,
+        JointForce = 26000, JointMaxVelocity = 42, JointResponsiveness = 17,
+        SelfRight = true,
+        BalanceTorque = 2600,
+        BalanceResponsiveness = 2.2,
+        ReflexEnabled = true, ReflexStrength = 0.85,
+        ReflexDuration = 0.65, ReflexFrictionBoost = 2.4, ImpactAbsorption = 0.18,
+        NeckProtection = true, NeckProtectionMultiplier = 2.1,
+    },
+    Heavy = {
+        Density = 1.8,
+        MassScale = 1.65,
+        JointFriction = 65,
+        Friction = 1.0,
+        Elasticity = 0,
+        JointForce = 14000, JointMaxVelocity = 27, JointResponsiveness = 28,
+        SelfRight = false,
+        BalanceTorque = 0,
+        ReflexEnabled = true, ReflexStrength = 0.25,
+        ReflexDuration = 0.3, ReflexFrictionBoost = 0.8, ImpactAbsorption = 0.04,
+    },
+}
+
+local function deepCopy(source)
+    local out = {}
+    for key, value in pairs(source) do
+        if type(value) == "table" then
+            out[key] = deepCopy(value)
+        else
+            out[key] = value
+        end
+    end
+    return out
+end
+
+local function safeGet(object, property, fallback)
+    local ok, value = pcall(function()
+        return object[property]
+    end)
+    if ok then return value end
+    return fallback
+end
+
+local function safeSet(object, property, value)
+    return pcall(function()
+        object[property] = value
+    end)
+end
+
+local function disconnectAll(list)
+    for _, connection in ipairs(list) do
+        pcall(function() connection:Disconnect() end)
+    end
+    table.clear(list)
+end
+
+local function clampParameter(name, value)
+    local limits = PARAMETER_LIMITS[name]
+    if not limits then return nil end
+    local number = tonumber(value)
+    if not number then return nil end
+    return math.clamp(number, limits[1], limits[2])
+end
+
+local function getHumanoid(character)
+    return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getPlayerRoot(character)
+    return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function isBasePart(value)
+    return value and value:IsA("BasePart")
+end
+
+local function makeOrientationFromLook(lookVector)
+    local flat = Vector3.new(lookVector.X, 0, lookVector.Z)
+    if flat.Magnitude < 0.001 then
+        flat = Vector3.new(0, 0, -1)
+    else
+        flat = flat.Unit
+    end
+    return CFrame.lookAt(Vector3.zero, flat, Vector3.yAxis)
+end
+
+function EuphoriaRagdoll.new(engine, options)
+    assert(type(engine) == "table", "EuphoriaRagdoll.new(engine): expected ReanimateAlignEngine object")
+
+    local self = setmetatable({}, EuphoriaRagdoll)
+    self.engine = engine
+    self.config = deepCopy(DEFAULTS)
+    self.state = "READY"
+    self.lastError = nil
+    self.lastImpact = 0
+    self.lastImpactSpeed = 0
+    self.lastImpactPart = nil
+    self.lastImpactAt = 0
+    self.impactCount = 0
+    self.contactCount = 0
+    self.lastContactSpeed = 0
+    self.lastContactPart = nil
+    self.lastContactHit = nil
+    self.lastContactAt = 0
+    self._contactDebounce = {}
+    self.ragdollStartedAt = 0
+    self.recoverAt = nil
+    self.constraints = {}
+    self.attachments = {}
+    self.noCollisionConstraints = {}
+    self.connections = {}
+    self.partSnapshots = {}
+    self.attachedTargetSnapshots = {}
+    self.sourceVisibilitySnapshots = {}
+    self.fakeVisualSnapshots = {}
+    self.bodyPartList = {}
+    self._bodyParts = {}
+    self.sourceMotors = {}
+    self.fakeMotors = {}
+    self.motorSnapshots = {}
+    self.pausedAlignSnapshots = {}
+    self.rootWeldSnapshot = nil
+    self.rootWeldWasDestroyed = false
+    self._createdRootWeld = nil
+    self.engineConstraintSnapshots = {}
+    self.balanceAlign = nil
+    self.balanceAttachment = nil
+    self.hotkeyConnection = nil
+    self._reflexStartAt = 0
+    self._reflexActiveUntil = 0
+    self._reflexStrengthNow = 0
+    self.activePreset = "Normal"
+    self._destroyed = false
+    self._savedMirrorEnabled = false
+    self._pendingMirrorRestore = false
+    self._savedAutoMirror = nil
+    self._impactDebounce = 0
+    self._lastReflexAlpha = nil
+    self._simulationRadiusWasEnabled = false
+    self._simulationRadiusStartedByEuphoria = false
+
+    if type(options) == "table" then
+        for key, value in pairs(options) do
+            if self.config[key] ~= nil then
+                if PARAMETER_LIMITS[key] then
+                    self.config[key] = clampParameter(key, value) or self.config[key]
+                elseif type(self.config[key]) == "boolean" then
+                    self.config[key] = value == true
+                end
+            end
+        end
+    end
+
+    local ok, message = self:_validateRig()
+    if not ok then
+        self.state = "ERROR"
+        self.lastError = message
+    end
+
+    return self
+end
+
+function EuphoriaRagdoll:_getRigParts()
+    local engine = self.engine
+    local parts = engine.parts or {}
+    local result = {
+        HumanoidRootPart = engine.fakeRootPart or parts.HumanoidRootPart,
+        Torso = engine.fakeTorso or parts.Torso,
+        Head = parts.Head or engine.fakeHead,
+        ["Right Arm"] = parts.RightArm,
+        ["Left Arm"] = parts.LeftArm,
+        ["Right Leg"] = parts.RightLeg,
+        ["Left Leg"] = parts.LeftLeg,
+    }
+    return result
+end
+
+function EuphoriaRagdoll:_ensureR6RigParts()
+    local engine = self.engine
+    -- These constructor helpers are exposed as plain functions by the engine,
+    -- not colon methods. Call them with dot syntax to avoid shifting arguments.
+    if type(engine.ensureTorso) == "function" then
+        pcall(function() engine.ensureTorso() end)
+    end
+    if type(engine.ensureLimb) == "function" then
+        for _, name in ipairs({"LeftArm", "RightArm", "LeftLeg", "RightLeg"}) do
+            pcall(function() engine.ensureLimb(name) end)
+        end
+    end
+    if type(engine.ensureHead) == "function" then
+        pcall(function() engine.ensureHead() end)
+    end
+end
+
+function EuphoriaRagdoll:_validateRig()
+    local character = LOCAL_PLAYER and LOCAL_PLAYER.Character
+    if not character then
+        return false, "LocalPlayer.Character is not available. Start ReanimateAlignEngine first."
+    end
+
+    local humanoid = getHumanoid(character)
+    if not humanoid then return false, "Character Humanoid not found." end
+    if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
+        return false, "R6 only: the current player character is not R6."
+    end
+
+    self:_ensureR6RigParts()
+    local engine = self.engine
+    if not engine.rig or not engine.rig:IsA("Model") then
+        return false, "engine.rig is missing. Initialize ReanimateAlignEngine before EuphoriaRagdoll."
+    end
+
+    local fakeParts = self:_getRigParts()
+    for _, name in ipairs({"HumanoidRootPart", "Torso", "Head", "Right Arm", "Left Arm", "Right Leg", "Left Leg"}) do
+        if not isBasePart(fakeParts[name]) then
+            return false, "FakeRig R6 part missing: " .. name
+        end
+    end
+
+    -- Euphoria physics is deliberately built on the REAL R6 avatar, matching
+    -- the original FakeBodyEngine ragdoll. The FakeRig remains welded to the
+    -- real HumanoidRootPart and follows the physical Motor6D pose below.
+    local sourceParts = {
+        HumanoidRootPart = character:FindFirstChild("HumanoidRootPart"),
+        Torso = character:FindFirstChild("Torso"),
+        Head = character:FindFirstChild("Head"),
+        ["Right Arm"] = character:FindFirstChild("Right Arm"),
+        ["Left Arm"] = character:FindFirstChild("Left Arm"),
+        ["Right Leg"] = character:FindFirstChild("Right Leg"),
+        ["Left Leg"] = character:FindFirstChild("Left Leg"),
+    }
+    for name, part in pairs(sourceParts) do
+        if not isBasePart(part) or not part:IsDescendantOf(character) then
+            return false, "Real R6 body part missing: " .. name
+        end
+    end
+
+    local sourceMotors = {}
+    for _, definition in ipairs(JOINTS) do
+        local expectedPart0 = sourceParts[definition.part0]
+        local expectedPart1 = sourceParts[definition.part1]
+        local found
+        for _, descendant in ipairs(character:GetDescendants()) do
+            if descendant:IsA("Motor6D")
+                and descendant.Name == definition.motor
+                and descendant.Part0 == expectedPart0
+                and descendant.Part1 == expectedPart1
+                and not descendant:FindFirstAncestorOfClass("Accessory")
+                and not descendant:FindFirstAncestorOfClass("Tool")
+                and not descendant:IsDescendantOf(engine.rig) then
+                found = descendant
+                break
+            end
+        end
+        if not found then
+            return false, "Canonical R6 Motor6D not found: " .. definition.motor
+                .. " (" .. definition.part0 .. " -> " .. definition.part1 .. ")"
+        end
+        sourceMotors[definition.motor] = found
+    end
+
+    self.character = character
+    self.humanoid = humanoid
+    self.playerRoot = sourceParts.HumanoidRootPart
+    self.parts = sourceParts                 -- physical source-character parts
+    self.bodyPartList = {
+        sourceParts.HumanoidRootPart, sourceParts.Torso, sourceParts.Head,
+        sourceParts["Right Arm"], sourceParts["Left Arm"],
+        sourceParts["Right Leg"], sourceParts["Left Leg"],
+    }
+    self.sourceMotors = sourceMotors         -- real R6 motors disabled during ragdoll
+    self.fakeParts = engine.parts            -- visual proxy parts / Align targets
+    self.fakeMotors = engine.motors          -- driven from source body frames
+    return true
+end
+
+function EuphoriaRagdoll:_snapshotParts()
+    self.partSnapshots = {}
+    self._bodyParts = {}
+    for _, part in ipairs(self.bodyPartList or {}) do
+        if isBasePart(part) and not self.partSnapshots[part] then
+            self.partSnapshots[part] = {
+                Anchored = part.Anchored,
+                Massless = part.Massless,
+                CanCollide = part.CanCollide,
+                CanTouch = part.CanTouch,
+                CanQuery = part.CanQuery,
+                CollisionGroup = safeGet(part, "CollisionGroup", nil),
+                CustomPhysicalProperties = part.CustomPhysicalProperties,
+            }
+            table.insert(self._bodyParts, part)
+        end
+    end
+end
+
+-- ReanimateAlignEngine intentionally sets attached target parts CanCollide=false
+-- during normal alignment. During ragdoll this lets selected physical pieces
+-- pass through floors. Temporarily restore world collision while keeping every
+-- target AlignPosition/AlignOrientation enabled, then restore the exact pre-
+-- ragdoll state on recovery. Also suppress target-vs-own-body collision only.
+function EuphoriaRagdoll:_snapshotAttachedTargets()
+    self.attachedTargetSnapshots = {}
+    local seen = {}
+    for partName, state in pairs(self.engine.states or {}) do
+        local target = type(state) == "table" and state.targetPart or nil
+        if isBasePart(target) and target.Parent and not seen[target] then
+            seen[target] = true
+            self.attachedTargetSnapshots[target] = {
+                CanCollide = target.CanCollide,
+                CanTouch = target.CanTouch,
+                CanQuery = target.CanQuery,
+                Massless = target.Massless,
+                Anchored = target.Anchored,
+                CollisionGroup = safeGet(target, "CollisionGroup", nil),
+            }
+        end
+    end
+end
+
+function EuphoriaRagdoll:_enableAttachedTargetCollisions()
+    for target, snapshot in pairs(self.attachedTargetSnapshots or {}) do
+        if target and target.Parent then
+            pcall(function()
+                target.Anchored = false
+                target.CanCollide = self.config.Collisions == true
+                target.CanTouch = true
+                target.CanQuery = true
+            end)
+            -- Do not let an aligned prop collide with the source avatar itself;
+            -- world/map collision remains enabled so it can land on platforms.
+            for _, bodyPart in ipairs(self._bodyParts or {}) do
+                if bodyPart and bodyPart.Parent and bodyPart ~= target then
+                    local noCollision = Instance.new("NoCollisionConstraint")
+                    table.insert(self.noCollisionConstraints, noCollision)
+                    noCollision.Name = "Euphoria_Target_NoSelfCollision"
+                    noCollision.Part0 = target
+                    noCollision.Part1 = bodyPart
+                    noCollision.Parent = target
+                end
+            end
+        end
+    end
+end
+
+function EuphoriaRagdoll:_updateAttachedTargetCollisions()
+    for target in pairs(self.attachedTargetSnapshots or {}) do
+        if target and target.Parent then
+            pcall(function()
+                target.CanCollide = self.config.Collisions == true
+                target.CanTouch = true
+                target.CanQuery = true
+            end)
+        end
+    end
+end
+
+function EuphoriaRagdoll:_restoreAttachedTargetPhysics()
+    for target, snapshot in pairs(self.attachedTargetSnapshots or {}) do
+        if target and target.Parent then
+            for property, value in pairs(snapshot) do
+                if value ~= nil then safeSet(target, property, value) end
+            end
+        end
+    end
+    table.clear(self.attachedTargetSnapshots or {})
+end
+
+function EuphoriaRagdoll:_restoreSourceVisibility()
+    for _, snapshot in ipairs(self.sourceVisibilitySnapshots or {}) do
+        local part = snapshot.part
+        if part and part.Parent then
+            safeSet(part, "LocalTransparencyModifier", snapshot.LocalTransparencyModifier)
+        end
+    end
+    table.clear(self.sourceVisibilitySnapshots or {})
+end
+
+function EuphoriaRagdoll:_applySourceCharacterVisibility()
+    self:_restoreSourceVisibility()
+    if not self.config.HideSourceCharacter or not self.character then return end
+
+    for _, descendant in ipairs(self.character:GetDescendants()) do
+        if descendant:IsA("BasePart")
+            and (not self.engine.rig or not descendant:IsDescendantOf(self.engine.rig)) then
+            table.insert(self.sourceVisibilitySnapshots, {
+                part = descendant,
+                LocalTransparencyModifier = descendant.LocalTransparencyModifier,
+            })
+            -- Local-only visual change; does not alter server physics or properties.
+            descendant.LocalTransparencyModifier = 1
+        end
+    end
+end
+
+function EuphoriaRagdoll:_snapshotFakeRigVisuals()
+    self.fakeVisualSnapshots = {}
+    for name, part in pairs(self.fakeParts or {}) do
+        if isBasePart(part) then
+            self.fakeVisualSnapshots[part] = {
+                Transparency = part.Transparency,
+                LocalTransparencyModifier = part.LocalTransparencyModifier,
+                CastShadow = part.CastShadow,
+            }
+        end
+    end
+    local root = self.engine.fakeRootPart
+    if isBasePart(root) and not self.fakeVisualSnapshots[root] then
+        self.fakeVisualSnapshots[root] = {
+            Transparency = root.Transparency,
+            LocalTransparencyModifier = root.LocalTransparencyModifier,
+            CastShadow = root.CastShadow,
+        }
+    end
+end
+
+function EuphoriaRagdoll:_applyFakeRigVisibility()
+    for part, snapshot in pairs(self.fakeVisualSnapshots or {}) do
+        if part and part.Parent then
+            local isRoot = part == self.engine.fakeRootPart
+            if isRoot then
+                safeSet(part, "Transparency", 1)
+                safeSet(part, "LocalTransparencyModifier", 1)
+            elseif self.config.Visible then
+                safeSet(part, "Transparency", 0)
+                safeSet(part, "LocalTransparencyModifier", 0)
+                safeSet(part, "CastShadow", false)
+            else
+                safeSet(part, "Transparency", snapshot.Transparency)
+                safeSet(part, "LocalTransparencyModifier", snapshot.LocalTransparencyModifier)
+                safeSet(part, "CastShadow", snapshot.CastShadow)
+            end
+        end
+    end
+end
+
+function EuphoriaRagdoll:_restoreFakeRigVisuals()
+    for part, snapshot in pairs(self.fakeVisualSnapshots or {}) do
+        if part and part.Parent then
+            safeSet(part, "Transparency", snapshot.Transparency)
+            safeSet(part, "LocalTransparencyModifier", snapshot.LocalTransparencyModifier)
+            safeSet(part, "CastShadow", snapshot.CastShadow)
+        end
+    end
+    table.clear(self.fakeVisualSnapshots or {})
+end
+
+function EuphoriaRagdoll:_snapshotMotors()
+    self.motorSnapshots = {}
+    for _, definition in ipairs(JOINTS) do
+        local motor = self.sourceMotors and self.sourceMotors[definition.motor]
+        if motor then
+            self.motorSnapshots[motor] = {
+                Enabled = safeGet(motor, "Enabled", true),
+                Transform = motor.Transform,
+                C0 = motor.C0,
+                C1 = motor.C1,
+                Part0 = motor.Part0,
+                Part1 = motor.Part1,
+            }
+        end
+    end
+end
+
+function EuphoriaRagdoll:_createJointConstraint(definition)
+    local motor = self.sourceMotors and self.sourceMotors[definition.motor]
+    if not motor or not motor.Parent then
+        return false, "Missing real R6 motor: " .. definition.motor
+    end
+    local part0, part1 = motor.Part0, motor.Part1
+    if not isBasePart(part0) or not isBasePart(part1) then
+        return false, "Invalid source joint parts for " .. definition.motor
+    end
+
+    local snapshot = self.motorSnapshots[motor]
+    local a0 = Instance.new("Attachment")
+    table.insert(self.attachments, a0)
+    a0.Name = "Euphoria_R6_A0_" .. definition.key
+    a0.CFrame = (snapshot and snapshot.C0 or motor.C0)
+        * (snapshot and snapshot.Transform or motor.Transform)
+    a0.Parent = part0
+
+    local a1 = Instance.new("Attachment")
+    table.insert(self.attachments, a1)
+    a1.Name = "Euphoria_R6_A1_" .. definition.key
+    a1.CFrame = snapshot and snapshot.C1 or motor.C1
+    a1.Parent = part1
+
+    -- A BallSocketConstraint holds the two anatomical pivots together and
+    -- limits their travel. A soft AlignOrientation alongside it acts as a
+    -- low-strength muscle tone, resisting extreme motion without locking the
+    -- joint into a rigid Motor6D pose.
+    local limits = JOINT_LIMITS[definition.key] or JOINT_LIMITS.Root
+    local joint = Instance.new("BallSocketConstraint")
+    table.insert(self.constraints, joint)
+    joint.Name = "Euphoria_R6_Joint_" .. definition.key
+    joint.Attachment0 = a0
+    joint.Attachment1 = a1
+    joint.LimitsEnabled = true
+    joint.UpperAngle = limits.upper
+    joint.TwistLimitsEnabled = true
+    joint.TwistLowerAngle = limits.twistLower
+    joint.TwistUpperAngle = limits.twistUpper
+    joint.Restitution = 0
+    joint.MaxFrictionTorque = self.config.JointFriction * 4
+    joint.Enabled = false
+    joint.Parent = part0
+
+    local muscle = Instance.new("AlignOrientation")
+    table.insert(self.constraints, muscle)
+    muscle.Name = "Euphoria_R6_Muscle_" .. definition.key
+    muscle.Mode = Enum.OrientationAlignmentMode.TwoAttachment
+    muscle.Attachment0 = a0
+    muscle.Attachment1 = a1
+    muscle.RigidityEnabled = false
+    muscle.ReactionTorqueEnabled = true
+    muscle.PrimaryAxisOnly = false
+    muscle.MaxTorque = self.config.JointForce * 0.025
+    muscle.MaxAngularVelocity = self.config.JointMaxVelocity * 0.35
+    muscle.Responsiveness = math.max(5, self.config.JointResponsiveness * 0.25)
+    muscle.Enabled = false
+    muscle.Parent = part0
+
+    return true
+end
+
+function EuphoriaRagdoll:_applyPhysicalProperties()
+    local cfg = self.config
+    local density = math.clamp(cfg.Density * cfg.MassScale, 0.1, 10)
+    local physical
+    pcall(function()
+        physical = PhysicalProperties.new(density, cfg.Friction, cfg.Elasticity, 1, 1)
+    end)
+
+    for part, snapshot in pairs(self.partSnapshots or {}) do
+        if part and part.Parent then
+            part.Anchored = false
+            part.Massless = false
+            part.CanTouch = true
+            part.CanQuery = true
+            -- HRP is the camera/root carrier and should not catch on the floor.
+            part.CanCollide = (part ~= self.parts.HumanoidRootPart) and (cfg.Collisions == true)
+            if physical then part.CustomPhysicalProperties = physical end
+        end
+    end
+end
+
+function EuphoriaRagdoll:_restorePhysicalProperties()
+    for part, snapshot in pairs(self.partSnapshots) do
+        if part and part.Parent then
+            for property, value in pairs(snapshot) do
+                safeSet(part, property, value)
+            end
+        end
+    end
+end
+
+function EuphoriaRagdoll:_destroyPhysicsObjects()
+    -- Use independent protected blocks so one invalid Instance never prevents
+    -- the remaining Euphoria-owned objects from being removed.
+    for _, object in ipairs(self.constraints or {}) do
+        pcall(function() if object then object:Destroy() end end)
+    end
+    for _, object in ipairs(self.noCollisionConstraints or {}) do
+        pcall(function() if object then object:Destroy() end end)
+    end
+    for _, object in ipairs(self.attachments or {}) do
+        pcall(function() if object then object:Destroy() end end)
+    end
+    table.clear(self.constraints or {})
+    table.clear(self.noCollisionConstraints or {})
+    table.clear(self.attachments or {})
+
+    if self.balanceAlign then
+        pcall(function() self.balanceAlign:Destroy() end)
+        self.balanceAlign = nil
+    end
+    if self.balanceAttachment then
+        pcall(function() self.balanceAttachment:Destroy() end)
+        self.balanceAttachment = nil
+    end
+end
+
+function EuphoriaRagdoll:_restoreEngineConstraintStates()
+    for constraint, wasEnabled in pairs(self.engineConstraintSnapshots or {}) do
+        if constraint and constraint.Parent then
+            safeSet(constraint, "Enabled", wasEnabled)
+        end
+    end
+    table.clear(self.engineConstraintSnapshots or {})
+
+    local weldSnapshot = self.rootWeldSnapshot
+    if weldSnapshot and weldSnapshot.instance and weldSnapshot.instance.Parent then
+        safeSet(weldSnapshot.instance, "Enabled", weldSnapshot.Enabled)
+        if self.engine and self.engine.torsoWeld == weldSnapshot.instance then
+            self.engine.torsoWeld = weldSnapshot.instance
+        end
+    end
+    self.rootWeldSnapshot = nil
+
+    local createdWeld = self._createdRootWeld
+    if createdWeld then
+        pcall(function() if createdWeld.Parent then createdWeld:Destroy() end end)
+        if self.engine and self.engine.torsoWeld == createdWeld then
+            self.engine.torsoWeld = nil
+        end
+        self._createdRootWeld = nil
+    end
+end
+
+function EuphoriaRagdoll:_setMotorsEnabled(enabled, preserveCurrentPose)
+    for _, definition in ipairs(JOINTS) do
+        local motor = self.sourceMotors and self.sourceMotors[definition.motor]
+        if motor and motor.Parent then
+            local snapshot = self.motorSnapshots[motor]
+            if enabled then
+                if snapshot then
+                    safeSet(motor, "Part0", snapshot.Part0)
+                    safeSet(motor, "Part1", snapshot.Part1)
+                    safeSet(motor, "C0", snapshot.C0)
+                    safeSet(motor, "C1", snapshot.C1)
+                    if preserveCurrentPose and snapshot.Part0 and snapshot.Part1
+                        and snapshot.Part0.Parent and snapshot.Part1.Parent then
+                        -- Reconstruct Transform from the current world part frames
+                        -- before reconnecting Motor6D, preventing a recovery snap.
+                        local relative = snapshot.Part0.CFrame:ToObjectSpace(snapshot.Part1.CFrame)
+                        safeSet(motor, "Transform", snapshot.C0:Inverse() * relative * snapshot.C1)
+                    else
+                        safeSet(motor, "Transform", snapshot.Transform)
+                    end
+                    safeSet(motor, "Enabled", snapshot.Enabled)
+                else
+                    safeSet(motor, "Enabled", true)
+                end
+            else
+                safeSet(motor, "Enabled", false)
+            end
+        end
+    end
+end
+
+function EuphoriaRagdoll:_createBalanceAssist()
+    if not self.config.SelfRight or self.config.BalanceTorque <= 0 then return end
+    local torso = self.parts.Torso
+    if not isBasePart(torso) then return end
+
+    local attachment = Instance.new("Attachment")
+    self.balanceAttachment = attachment
+    attachment.Name = "Euphoria_BalanceAttachment"
+    attachment.Parent = torso
+
+    local align = Instance.new("AlignOrientation")
+    self.balanceAlign = align
+    align.Name = "Euphoria_BalanceAssist"
+    align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+    align.Attachment0 = attachment
+    align.RigidityEnabled = false
+    align.ReactionTorqueEnabled = false
+    align.PrimaryAxisOnly = false
+    align.MaxTorque = self.config.BalanceTorque
+    align.MaxAngularVelocity = self.config.BalanceMaxAngularVelocity
+    align.Responsiveness = self.config.BalanceResponsiveness
+    align.CFrame = self._uprightTarget or CFrame.identity
+    align.Parent = torso
+
+end
+
+function EuphoriaRagdoll:_updateBalanceAssist()
+    if self.balanceAlign and self.balanceAlign.Parent then
+        self.balanceAlign.MaxTorque = self.config.BalanceTorque
+        self.balanceAlign.MaxAngularVelocity = self.config.BalanceMaxAngularVelocity
+        self.balanceAlign.Responsiveness = self.config.BalanceResponsiveness
+        self.balanceAlign.Enabled = self.config.SelfRight and self.config.BalanceTorque > 0
+    elseif self.state == "RAGDOLL" and self.config.SelfRight then
+        self:_createBalanceAssist()
+    end
+end
+
+function EuphoriaRagdoll:_applyJointSettings()
+    local reflexAlpha = self:_getReflexAlpha(os.clock())
+    local reflexBoost = 1 + (self.config.ReflexFrictionBoost * self._reflexStrengthNow * reflexAlpha)
+    for _, definition in ipairs(JOINTS) do
+        local joint
+        local muscle
+        local jointName = "Euphoria_R6_Joint_" .. definition.key
+        local muscleName = "Euphoria_R6_Muscle_" .. definition.key
+        for _, candidate in ipairs(self.constraints or {}) do
+            if candidate then
+                if candidate.Name == jointName then
+                    joint = candidate
+                elseif candidate.Name == muscleName then
+                    muscle = candidate
+                end
+            end
+        end
+
+        local neckBoost = (definition.key == "Neck" and self.config.NeckProtection)
+            and self.config.NeckProtectionMultiplier or 1
+        if joint and joint.Parent then
+            safeSet(joint, "MaxFrictionTorque",
+                self.config.JointFriction * 4 * neckBoost * reflexBoost)
+        end
+        if muscle and muscle.Parent then
+            safeSet(muscle, "MaxTorque", self.config.JointForce * 0.025 * neckBoost * reflexBoost)
+            safeSet(muscle, "MaxAngularVelocity", self.config.JointMaxVelocity * 0.35)
+            safeSet(muscle, "Responsiveness", math.max(5, self.config.JointResponsiveness * 0.25))
+        end
+    end
+    self:_updateBalanceAssist()
+    self:_applyPhysicalProperties()
+end
+
+function EuphoriaRagdoll:_getReflexAlpha(now)
+    if not self.config.ReflexEnabled or self._reflexActiveUntil <= 0 then
+        return 0
+    end
+    now = now or os.clock()
+    local duration = math.max(self.config.ReflexDuration, 0.05)
+    local alpha = 1 - ((now - self._reflexStartAt) / duration)
+    return math.clamp(alpha, 0, 1)
+end
+
+function EuphoriaRagdoll:_handleImpact(part, hit, relativeVelocity, speed, now)
+    self._impactDebounce = now
+    self.lastImpact = math.clamp(speed / math.max(self.config.ImpactThreshold, 1), 0, 5)
+    self.lastImpactSpeed = speed
+    self.lastImpactPart = part.Name
+    self.lastImpactAt = now
+    self.impactCount = (self.impactCount or 0) + 1
+
+    local reflexAlpha = 0
+    if self.config.ReflexEnabled then
+        reflexAlpha = math.clamp(
+            (speed - self.config.ImpactThreshold) / math.max(self.config.ImpactThreshold * 2, 1) + 0.35,
+            0.15,
+            1
+        )
+        self._reflexStartAt = now
+        self._reflexActiveUntil = now + self.config.ReflexDuration
+        self._reflexStrengthNow = self.config.ReflexStrength * reflexAlpha
+
+        -- Mild impulse absorption approximates a protective muscle response.
+        -- It only affects this local R6 body part, never the impact target.
+        local absorb = math.clamp(self.config.ImpactAbsorption * self._reflexStrengthNow, 0, 0.65)
+        if absorb > 0 and relativeVelocity.Magnitude > 0.001 and part and part.Parent then
+            pcall(function()
+                local mass = part.AssemblyMass
+                part:ApplyImpulse(-relativeVelocity.Unit * mass * speed * absorb)
+            end)
+        end
+        self:_applyJointSettings()
+    end
+
+    local eventInfo = {
+        part = part,
+        hit = hit,
+        speed = speed,
+        intensity = self.lastImpact,
+        reflex = reflexAlpha,
+        time = now,
+    }
+    if self.Impact then self.Impact:Fire(eventInfo) end
+end
+
+function EuphoriaRagdoll:_connectImpactDetection()
+    disconnectAll(self._impactConnections or {})
+    self._impactConnections = {}
+    for part in pairs(self.partSnapshots) do
+        if part and part.Parent and part ~= self.parts.HumanoidRootPart then
+            local connection = part.Touched:Connect(function(hit)
+                if self.state ~= "RAGDOLL" or not hit
+                    or hit:IsDescendantOf(self.engine.rig)
+                    or (self.character and hit:IsDescendantOf(self.character)) then
+                    return
+                end
+                local now = os.clock()
+                local velocity = part.AssemblyLinearVelocity
+                local relativeVelocity = velocity
+                if hit:IsA("BasePart") then
+                    relativeVelocity = velocity - hit.AssemblyLinearVelocity
+                end
+                local speed = relativeVelocity.Magnitude
+
+                -- Every new physical contact is recorded, even below the
+                -- reflex threshold. This is useful in obbies/tower games where
+                -- touching a platform is not the same as taking game damage.
+                local perPart = self._contactDebounce[part]
+                if not perPart then
+                    perPart = setmetatable({}, {__mode = "k"})
+                    self._contactDebounce[part] = perPart
+                end
+                if now - (perPart[hit] or 0) >= 0.12 then
+                    perPart[hit] = now
+                    self.contactCount = (self.contactCount or 0) + 1
+                    self.lastContactSpeed = speed
+                    self.lastContactPart = part.Name
+                    self.lastContactHit = hit.Name
+                    self.lastContactAt = now
+                    if self.Contact then
+                        self.Contact:Fire({
+                            part = part,
+                            hit = hit,
+                            speed = speed,
+                            count = self.contactCount,
+                            time = now,
+                        })
+                    end
+                end
+
+                -- Only high-speed contacts trigger the optional Euphoria-style
+                -- damping/absorption response. This is not a game damage hook.
+                if speed >= self.config.ImpactThreshold
+                    and now - self._impactDebounce >= self.config.ImpactCooldown then
+                    self:_handleImpact(part, hit, relativeVelocity, speed, now)
+                end
+            end)
+            table.insert(self._impactConnections, connection)
+        end
+    end
+end
+
+function EuphoriaRagdoll:_syncFakeRigPose()
+    local fakeMotors = self.fakeMotors or self.engine.motors or {}
+    for _, definition in ipairs(JOINTS) do
+        local sourceMotor = self.sourceMotors and self.sourceMotors[definition.motor]
+        local fakeMotor = fakeMotors[definition.motor]
+        local snapshot = sourceMotor and self.motorSnapshots[sourceMotor]
+        if sourceMotor and fakeMotor and sourceMotor.Part0 and sourceMotor.Part1
+            and sourceMotor.Part0.Parent and sourceMotor.Part1.Parent
+            and fakeMotor.Parent and snapshot then
+            local neutral = snapshot.C0 * snapshot.C1:Inverse()
+            local current = sourceMotor.Part0.CFrame:ToObjectSpace(sourceMotor.Part1.CFrame)
+            local sourceDelta = current * neutral:Inverse()
+            local targetDelta = fakeMotor.C0:Inverse() * sourceDelta.Rotation * fakeMotor.C0
+
+            -- The physical source joints are intentionally soft. Their pivots
+            -- can momentarily move under impact/network ownership; copying that
+            -- translation into a FakeRig Motor6D stretches the proxy skeleton.
+            -- Mirror rotation only: the FakeRig's native Motor6Ds keep bone
+            -- lengths and every limb connected at its proper R6 joint.
+            fakeMotor.Transform = targetDelta.Rotation
+        end
+    end
+end
+
+function EuphoriaRagdoll:_disablePlayerMovement()
+    -- Disable the stock PlayerModule controls when present. Some executors or
+    -- games replace PlayerModule, so the ContextActionService/Humanoid lock
+    -- below remains the fallback.
+    self._controlsSnapshot = nil
+    local playerScripts = LOCAL_PLAYER and LOCAL_PLAYER:FindFirstChildOfClass("PlayerScripts")
+    local playerModuleScript = playerScripts and playerScripts:FindFirstChild("PlayerModule")
+    if playerModuleScript then
+        local ok, playerModule = pcall(require, playerModuleScript)
+        if ok and type(playerModule) == "table" and type(playerModule.GetControls) == "function" then
+            local controlsOk, controls = pcall(function() return playerModule:GetControls() end)
+            if controlsOk and controls then
+                local wasEnabled = controls.enabled ~= false
+                self._controlsSnapshot = { controls = controls, wasEnabled = wasEnabled }
+                if wasEnabled and type(controls.Disable) == "function" then
+                    pcall(function() controls:Disable() end)
+                end
+            end
+        end
+    end
+
+    -- Sink Roblox's standard movement actions at high priority. This prevents
+    -- the default control scripts from continuing to steer the physical body.
+    self._movementActionName = self._movementActionName
+        or ("Euphoria_R6_BlockMovement_" .. tostring(LOCAL_PLAYER.UserId))
+    local sink = function()
+        return Enum.ContextActionResult.Sink
+    end
+    pcall(function()
+        ContextActionService:UnbindAction(self._movementActionName)
+        ContextActionService:BindActionAtPriority(
+            self._movementActionName,
+            sink,
+            false,
+            Enum.ContextActionPriority.High.Value + 1000,
+            Enum.PlayerActions.CharacterForward,
+            Enum.PlayerActions.CharacterBackward,
+            Enum.PlayerActions.CharacterLeft,
+            Enum.PlayerActions.CharacterRight,
+            Enum.PlayerActions.CharacterJump
+        )
+        self._movementActionBound = true
+    end)
+end
+
+function EuphoriaRagdoll:_restorePlayerMovement()
+    if self._movementActionBound and self._movementActionName then
+        pcall(function() ContextActionService:UnbindAction(self._movementActionName) end)
+    end
+    self._movementActionBound = false
+
+    local snapshot = self._controlsSnapshot
+    self._controlsSnapshot = nil
+    if snapshot and snapshot.wasEnabled and snapshot.controls
+        and type(snapshot.controls.Enable) == "function" then
+        pcall(function() snapshot.controls:Enable() end)
+    end
+end
+
+function EuphoriaRagdoll:_enforceMovementLock()
+    local humanoid = self.humanoid
+    if not humanoid or not humanoid.Parent then return end
+    -- Re-apply the lock in case the game's local movement controller writes
+    -- WalkSpeed/JumpPower again after the initial Ragdoll() call.
+    pcall(function()
+        if humanoid.WalkSpeed ~= 0 then humanoid.WalkSpeed = 0 end
+        if humanoid.JumpPower ~= 0 then humanoid.JumpPower = 0 end
+        if humanoid.JumpHeight ~= 0 then humanoid.JumpHeight = 0 end
+        if humanoid.AutoRotate then humanoid.AutoRotate = false end
+        if humanoid.Jump then humanoid.Jump = false end
+        humanoid:Move(Vector3.zero, false)
+
+        -- A number of games re-enable Running/Jumping from their own local
+        -- controller. Re-disable the captured locomotion states and return to
+        -- Physics every simulation step, while leaving PlatformStand=false as
+        -- in the original FakeBodyEngine implementation.
+        for _, record in ipairs(self.humanoidSnapshot and self.humanoidSnapshot.stateEnabled or {}) do
+            if record.state ~= Enum.HumanoidStateType.Physics then
+                pcall(function() humanoid:SetStateEnabled(record.state, false) end)
+            end
+        end
+        if humanoid:GetState() ~= Enum.HumanoidStateType.Physics then
+            humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+        end
+    end)
+end
+
+function EuphoriaRagdoll:_ensureEngineAlignsActive()
+    -- ReanimateAlignEngine's target Aligns are the mechanism that keeps map
+    -- parts following the FakeRig. Never disable them during this ragdoll.
+    local restored = 0
+    for _, state in pairs(self.engine.states or {}) do
+        if type(state) == "table" and state.targetPart and state.targetPart.Parent then
+            if state.alignPos and state.alignPos.Parent then
+                if self.engineConstraintSnapshots[state.alignPos] == nil then
+                    self.engineConstraintSnapshots[state.alignPos] = safeGet(state.alignPos, "Enabled", true)
+                end
+                pcall(function() state.alignPos.Enabled = true end)
+                restored = restored + 1
+            end
+            if state.alignOri and state.alignOri.Parent then
+                if self.engineConstraintSnapshots[state.alignOri] == nil then
+                    self.engineConstraintSnapshots[state.alignOri] = safeGet(state.alignOri, "Enabled", true)
+                end
+                pcall(function() state.alignOri.Enabled = true end)
+                restored = restored + 1
+            end
+        end
+    end
+
+    -- Confirm the FakeRootWeld still connects the FakeRig to the live HRP.
+    local root = self.playerRoot
+    local fakeRoot = self.engine.fakeRootPart
+    local weld = self.engine.torsoWeld
+    if root and fakeRoot and root.Parent and fakeRoot.Parent then
+        if not weld or not weld.Parent or weld.Part0 ~= root or weld.Part1 ~= fakeRoot then
+            weld = root:FindFirstChild("FakeRootWeld")
+        end
+        if not weld or not weld.Parent then
+            -- Rebuild the same identity Weld used by ReanimateAlignEngine.
+            -- FakeRoot is a massless proxy and follows the real HRP exactly.
+            local ok, created = pcall(function()
+                local instance = Instance.new("Weld")
+                instance.Name = "FakeRootWeld"
+                instance.Part0 = root
+                instance.Part1 = fakeRoot
+                instance.C0 = CFrame.identity
+                instance.C1 = CFrame.identity
+                instance.Parent = root
+                return instance
+            end)
+            if ok then
+                weld = created
+                self._createdRootWeld = created
+            end
+        end
+        if weld and weld.Parent then
+            if weld ~= self._createdRootWeld and self.rootWeldSnapshot == nil then
+                self.rootWeldSnapshot = {
+                    instance = weld,
+                    Enabled = safeGet(weld, "Enabled", true),
+                }
+            end
+            self.engine.torsoWeld = weld
+            pcall(function() weld.Enabled = true end)
+            pcall(function()
+                fakeRoot.Anchored = false
+                fakeRoot.Massless = true
+                fakeRoot.CanCollide = false
+                fakeRoot.CanTouch = false
+                fakeRoot.CanQuery = false
+            end)
+        end
+    end
+    return restored
+end
+
+function EuphoriaRagdoll:_suspendEnginePoseWriters()
+    local engine = self.engine
+    self._engineLoopSnapshot = {
+        motorControl = engine._motorControlConnection ~= nil,
+        toolPose = engine._toolPoseConnection ~= nil,
+    }
+
+    -- These optional ReanimateAlignEngine loops write FakeRig Motor6D.Transform
+    -- during PreSimulation. They must be suspended while Euphoria copies the
+    -- live source-ragdoll pose, otherwise the two writers race each frame.
+    if type(engine.StopMotorControlLoop) == "function" then
+        pcall(function() engine:StopMotorControlLoop(false) end) -- keep user overrides
+    end
+    if type(engine.StopToolPoseLoop) == "function" then
+        pcall(function() engine:StopToolPoseLoop() end)
+    end
+end
+
+function EuphoriaRagdoll:_restoreEnginePoseWriters()
+    local snapshot = self._engineLoopSnapshot
+    self._engineLoopSnapshot = nil
+    if not snapshot then return end
+
+    local engine = self.engine
+    if snapshot.motorControl and type(engine.StartMotorControlLoop) == "function"
+        and not engine._motorControlConnection then
+        pcall(function() engine:StartMotorControlLoop() end)
+    end
+    if snapshot.toolPose and type(engine.StartToolPoseLoop) == "function"
+        and not engine._toolPoseConnection then
+        pcall(function() engine:StartToolPoseLoop() end)
+    end
+end
+
+function EuphoriaRagdoll:_startRuntimeUpdates()
+    disconnectAll(self.connections)
+
+    -- Run the input lock immediately before the physics step so a game-side
+    -- LocalScript cannot sneak a movement vector into the next simulation.
+    local movementLockConnection = RunService.PreSimulation:Connect(function()
+        if self.state == "RAGDOLL" then
+            self:_enforceMovementLock()
+        end
+    end)
+    table.insert(self.connections, movementLockConnection)
+
+    local connection = RunService.Heartbeat:Connect(function(dt)
+        if self.state ~= "RAGDOLL" then return end
+
+        if self.config.AutoRecover and self.recoverAt and os.clock() >= self.recoverAt then
+            self:Recover("auto-recover")
+            return
+        end
+
+        -- Keep the actual character under physics control, not PlayerModule
+        -- movement. This is repeated because some games rewrite movement values.
+        self:_enforceMovementLock()
+
+        -- Copy the real R6 physical joint pose to the existing FakeRig. Do not
+        -- pause AlignPosition/AlignOrientation from ReanimateAlignEngine and do
+        -- not release FakeRootWeld: attached map parts must continue following.
+        self:_syncFakeRigPose()
+
+        if self.balanceAlign and self.balanceAlign.Parent then
+            self:_updateBalanceAssist()
+        end
+
+        -- Controlled angular damping, adapted from the old script's per-assembly
+        -- damping. It limits runaway spin without anchoring or forcing upright.
+        local frictionScale = math.clamp((self.config.JointFriction or 0) / 18, 0, 3)
+        local processed = {}
+        for _, part in ipairs(self._bodyParts or {}) do
+            if part and part.Parent and not part.Anchored then
+                local assembly = part.AssemblyRootPart or part
+                if not processed[assembly] then
+                    processed[assembly] = true
+                    local mass = math.max(assembly.AssemblyMass, 0.1)
+                    local angular = assembly.AssemblyAngularVelocity
+                    local angularLimit = 8
+                    if angular.Magnitude > angularLimit then
+                        assembly.AssemblyAngularVelocity = angular.Unit * angularLimit
+                        angular = assembly.AssemblyAngularVelocity
+                    end
+                    if angular.Magnitude > 0.05 and frictionScale > 0 then
+                        pcall(function()
+                            assembly:ApplyAngularImpulse(-angular * mass
+                                * math.clamp(dt * 2.2 * frictionScale, 0, 0.16))
+                        end)
+                    end
+                    local linear = assembly.AssemblyLinearVelocity
+                    if linear.Magnitude > 34 then
+                        assembly.AssemblyLinearVelocity = linear.Unit * 34
+                    end
+                end
+            end
+        end
+
+        if self._reflexActiveUntil > 0 then
+            local alpha = self:_getReflexAlpha(os.clock())
+            if alpha <= 0 then
+                self._reflexActiveUntil = 0
+                self._reflexStrengthNow = 0
+                self:_applyJointSettings()
+            elseif math.abs(alpha - (self._lastReflexAlpha or -1)) >= 0.08 then
+                self._lastReflexAlpha = alpha
+                self:_applyJointSettings()
+            end
+        end
+    end)
+    table.insert(self.connections, connection)
+end
+
+function EuphoriaRagdoll:_stopRuntimeUpdates()
+    disconnectAll(self.connections)
+    disconnectAll(self._impactConnections or {})
+    self._impactConnections = {}
+end
+
+function EuphoriaRagdoll:Ragdoll()
+    if self._destroyed then return false, "Extension destroyed." end
+    if self.state == "RAGDOLL" then return true, "Already ragdolled." end
+
+    local valid, reason = self:_validateRig()
+    if not valid then
+        self.lastError = reason
+        self.state = "ERROR"
+        return false, reason
+    end
+
+    self.state = "PREPARING"
+    self.lastError = nil
+    self._savedMirrorEnabled = self.engine.playerMirrorEnabled == true
+        or self.engine._playerMirrorEnabled == true
+    self._savedAutoMirror = self.engine.autoMirror
+    self:_suspendEnginePoseWriters()
+
+    -- Give the local client the best available chance to own the assemblies
+    -- being aligned. This is executor-only and silently falls back when the
+    -- environment does not expose sethiddenproperty. Preserve a pre-existing
+    -- engine setting and stop only the loop started by this controller.
+    self._simulationRadiusWasEnabled = self.engine._simulationRadiusEnabled == true
+    self._simulationRadiusStartedByEuphoria = false
+    if self.config.UseSimulationRadius and not self._simulationRadiusWasEnabled
+        and type(self.engine.StartSimulationRadius) == "function" then
+        local ok, result = pcall(function() return self.engine:StartSimulationRadius() end)
+        self._simulationRadiusStartedByEuphoria = ok and result == true
+    end
+
+    -- Snapshot the live R6 source body before changing any Motor6D or physics.
+    self:_snapshotParts()
+    self:_snapshotMotors()
+    self:_snapshotAttachedTargets()
+    self:_snapshotFakeRigVisuals()
+    self:_applySourceCharacterVisibility()
+    self:_applyFakeRigVisibility()
+
+    -- Match the original system: source R6 body becomes physical; the FakeRig
+    -- root weld and target Align constraints remain live as a visual/attachment
+    -- proxy. Re-enable them defensively in case a stale earlier controller
+    -- left an attached target disabled.
+    local activeAlignCount = self:_ensureEngineAlignsActive()
+    self._initialRootVelocity = self.playerRoot.AssemblyLinearVelocity
+    self:_disablePlayerMovement()
+
+    -- The source Humanoid is the physical ragdoll. Player Mirror only writes to
+    -- FakeRig, so stop it and let the pose-copy loop below own FakeRig motors.
+    if self._savedMirrorEnabled and type(self.engine.StopPlayerMirror) == "function" then
+        pcall(function() self.engine:StopPlayerMirror(false) end)
+    elseif type(self.engine.StopAnimations) == "function" then
+        pcall(function() self.engine:StopAnimations(0.08) end)
+    end
+    self.engine.autoMirror = false
+
+    local humanoid = self.humanoid
+    self.humanoidSnapshot = {
+        RequiresNeck = humanoid.RequiresNeck,
+        BreakJointsOnDeath = humanoid.BreakJointsOnDeath,
+        AutoRotate = humanoid.AutoRotate,
+        WalkSpeed = humanoid.WalkSpeed,
+        JumpPower = humanoid.JumpPower,
+        JumpHeight = humanoid.JumpHeight,
+        PlatformStand = humanoid.PlatformStand,
+        stateEnabled = {},
+    }
+    local statesToLock = {
+        Enum.HumanoidStateType.GettingUp,
+        Enum.HumanoidStateType.Running,
+        Enum.HumanoidStateType.RunningNoPhysics,
+        Enum.HumanoidStateType.Jumping,
+        Enum.HumanoidStateType.Climbing,
+        Enum.HumanoidStateType.Swimming,
+    }
+    for _, stateType in ipairs(statesToLock) do
+        local ok, wasEnabled = pcall(function() return humanoid:GetStateEnabled(stateType) end)
+        if ok then
+            table.insert(self.humanoidSnapshot.stateEnabled, {state = stateType, enabled = wasEnabled})
+        end
+    end
+
+    -- Free the real character's body segments, not the FakeRig proxies. Keep
+    -- world collisions and suppress self-collision with NoCollisionConstraints.
+    for _, part in ipairs(self._bodyParts or {}) do
+        if part and part.Parent then
+            part.Anchored = false
+            part.Massless = false
+            part.CanCollide = (part ~= self.parts.HumanoidRootPart) and (self.config.Collisions == true)
+            part.CanTouch = true
+            part.CanQuery = true
+        end
+    end
+
+    for i = 1, #(self._bodyParts or {}) do
+        for j = i + 1, #(self._bodyParts or {}) do
+            local a, b = self._bodyParts[i], self._bodyParts[j]
+            local noCollision = Instance.new("NoCollisionConstraint")
+            table.insert(self.noCollisionConstraints, noCollision)
+            noCollision.Name = "Euphoria_R6_NoSelfCollision"
+            noCollision.Part0 = a
+            noCollision.Part1 = b
+            noCollision.Parent = a
+        end
+    end
+
+    self:_enableAttachedTargetCollisions()
+
+    humanoid.RequiresNeck = false
+    humanoid.BreakJointsOnDeath = false
+
+    local created = 0
+    for _, definition in ipairs(JOINTS) do
+        local ok, message = self:_createJointConstraint(definition)
+        if not ok then
+            self.lastError = message
+            self:Recover("setup-failed")
+            return false, message
+        end
+        created = created + 1
+    end
+
+    -- Install all joint and muscle constraints first, then disable source
+    -- Motor6Ds and enable the articulated pivots to avoid a one-frame split.
+    self:_setMotorsEnabled(false)
+    for _, constraint in ipairs(self.constraints) do
+        if constraint and constraint.Parent then constraint.Enabled = true end
+    end
+
+    -- Preserve the character's existing movement velocity by default. Values
+    -- below 1 reduce the inherited launch speed; values above 1 amplify it.
+    local inheritScale = math.clamp(tonumber(self.config.InheritVelocity) or 1, 0, 2.5)
+    if math.abs(inheritScale - 1) > 0.001 then
+        for _, part in ipairs(self._bodyParts or {}) do
+            if part and part.Parent then
+                pcall(function()
+                    part.AssemblyLinearVelocity = part.AssemblyLinearVelocity * inheritScale
+                    part.AssemblyAngularVelocity = part.AssemblyAngularVelocity * inheritScale
+                end)
+            end
+        end
+    end
+
+    self:_applyPhysicalProperties()
+
+    humanoid.AutoRotate = false
+    humanoid.WalkSpeed = 0
+    humanoid.JumpPower = 0
+    humanoid.JumpHeight = 0
+    humanoid.PlatformStand = false
+    pcall(function() humanoid.Jump = false end)
+    for _, record in ipairs(self.humanoidSnapshot.stateEnabled) do
+        pcall(function() humanoid:SetStateEnabled(record.state, false) end)
+    end
+    pcall(function() humanoid:SetStateEnabled(Enum.HumanoidStateType.Physics, true) end)
+    pcall(function() humanoid:Move(Vector3.zero, false) end)
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+
+    -- IMPORTANT: ReanimateAlignEngine's FakeRootWeld and all six target Aligns
+    -- intentionally remain enabled. The FakeRig now follows the falling real
+    -- R6 body through _syncFakeRigPose(), so attached map parts cannot be left
+    -- behind or fall through the map.
+    self._uprightTarget = makeOrientationFromLook(self.playerRoot.CFrame.LookVector)
+    self:_createBalanceAssist()
+
+    self.ragdollStartedAt = os.clock()
+    self.recoverAt = self.config.AutoRecover
+        and (self.ragdollStartedAt + self.config.AutoRecoverDelay) or nil
+    self.state = "RAGDOLL"
+    self:_connectImpactDetection()
+    self:_startRuntimeUpdates()
+    self.StateChanged:Fire("RAGDOLL")
+    self:_updateUI()
+    return true, "Ragdoll enabled on real R6 body (" .. tostring(created)
+        .. " soft pivot joints); movement locked; " .. tostring(activeAlignCount)
+        .. " FakeRig target Align constraints kept active."
+end
+
+function EuphoriaRagdoll:Recover(reason)
+    if self.state ~= "RAGDOLL" and self.state ~= "PREPARING" and self.state ~= "ERROR" then
+        return true, "Already recovered."
+    end
+
+    self.state = "RECOVERING"
+    self.recoverAt = nil
+    self:_stopRuntimeUpdates()
+
+    -- Disable the soft pivot constraints before returning ownership to Motor6D.
+    for _, constraint in ipairs(self.constraints or {}) do
+        if constraint and constraint.Parent then
+            pcall(function() constraint.Enabled = false end)
+        end
+    end
+
+    -- Preserve the current fallen body pose when reconnecting the real R6 motors.
+    self:_setMotorsEnabled(true, true)
+    self:_destroyPhysicsObjects()
+    self:_restorePhysicalProperties()
+    self:_restoreAttachedTargetPhysics()
+    self:_restoreSourceVisibility()
+    self:_restoreFakeRigVisuals()
+
+    local humanoid = self.humanoid
+    local hs = self.humanoidSnapshot
+    if humanoid and humanoid.Parent and hs then
+        pcall(function() humanoid.RequiresNeck = hs.RequiresNeck end)
+        pcall(function() humanoid.BreakJointsOnDeath = hs.BreakJointsOnDeath end)
+        pcall(function() humanoid.AutoRotate = hs.AutoRotate end)
+        pcall(function() humanoid.WalkSpeed = hs.WalkSpeed end)
+        pcall(function() humanoid.JumpPower = hs.JumpPower end)
+        pcall(function() humanoid.JumpHeight = hs.JumpHeight end)
+        pcall(function() humanoid.PlatformStand = hs.PlatformStand end)
+        for _, record in ipairs(hs.stateEnabled or {}) do
+            pcall(function() humanoid:SetStateEnabled(record.state, record.enabled) end)
+        end
+        pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+    end
+    self:_restorePlayerMovement()
+    if self._simulationRadiusStartedByEuphoria
+        and not self._simulationRadiusWasEnabled
+        and type(self.engine.StopSimulationRadius) == "function" then
+        pcall(function() self.engine:StopSimulationRadius() end)
+    end
+    self._simulationRadiusStartedByEuphoria = false
+    self._simulationRadiusWasEnabled = false
+
+    -- Restore the animation layer that was active before ragdoll.
+    if self._savedMirrorEnabled and type(self.engine.StartPlayerMirror) == "function" then
+        local ok, result = pcall(function() return self.engine:StartPlayerMirror() end)
+        self._pendingMirrorRestore = not (ok and result ~= false)
+    elseif self._savedAutoMirror == true then
+        self.engine.autoMirror = true
+        self._pendingMirrorRestore = false
+    else
+        self.engine.autoMirror = self._savedAutoMirror == true
+        self._pendingMirrorRestore = false
+    end
+    self:_restoreEnginePoseWriters()
+
+    self._savedMirrorEnabled = false
+    self.motorSnapshots = {}
+    self.partSnapshots = {}
+    self._bodyParts = {}
+    self.humanoidSnapshot = nil
+    self._reflexStartAt = 0
+    self._reflexActiveUntil = 0
+    self._reflexStrengthNow = 0
+    self._lastReflexAlpha = nil
+    self.state = "READY"
+    self.StateChanged:Fire("READY", reason or "manual")
+    self:_updateUI()
+    return true, "Ragdoll recovered; source R6 body and ReanimateAlignEngine Aligns restored."
+end
+
+function EuphoriaRagdoll:Toggle()
+    if self.state == "RAGDOLL" then
+        return self:Recover("toggle")
+    end
+    return self:Ragdoll()
+end
+
+function EuphoriaRagdoll:SetParameter(name, value)
+    if self._destroyed then return false, "Extension destroyed." end
+    if self.config[name] == nil then
+        return false, "Unknown parameter: " .. tostring(name)
+    end
+
+    if PARAMETER_LIMITS[name] then
+        local clamped = clampParameter(name, value)
+        if clamped == nil then return false, "Parameter must be numeric: " .. name end
+        self.config[name] = clamped
+    elseif type(self.config[name]) == "boolean" then
+        self.config[name] = value == true
+    else
+        return false, "Unsupported parameter type: " .. name
+    end
+
+    if name == "Hotkeys" then
+        self:EnableHotkeys(self.config.Hotkeys)
+    elseif name == "UseSimulationRadius" and self.state == "RAGDOLL" then
+        if self.config.UseSimulationRadius then
+            if not self._simulationRadiusWasEnabled and not self._simulationRadiusStartedByEuphoria
+                and type(self.engine.StartSimulationRadius) == "function" then
+                local ok, result = pcall(function() return self.engine:StartSimulationRadius() end)
+                self._simulationRadiusStartedByEuphoria = ok and result == true
+            end
+        elseif self._simulationRadiusStartedByEuphoria then
+            if type(self.engine.StopSimulationRadius) == "function" then
+                pcall(function() self.engine:StopSimulationRadius() end)
+            end
+            self._simulationRadiusStartedByEuphoria = false
+        end
+    end
+    if not self._applyingPreset then
+        self.activePreset = "Custom"
+    end
+
+    if self.state == "RAGDOLL" then
+        self:_applyJointSettings()
+        if name == "Collisions" then
+            self:_updateAttachedTargetCollisions()
+        end
+        if name == "AutoRecover" or name == "AutoRecoverDelay" then
+            self.recoverAt = self.config.AutoRecover
+                and (os.clock() + self.config.AutoRecoverDelay)
+                or nil
+        end
+        if name == "ImpactCooldown" or name == "ImpactThreshold" then
+            self:_connectImpactDetection()
+        elseif name == "HideSourceCharacter" then
+            self:_applySourceCharacterVisibility()
+        elseif name == "Visible" then
+            self:_applyFakeRigVisibility()
+        end
+    end
+
+    self:_updateUI()
+    return true, self.config[name]
+end
+
+function EuphoriaRagdoll:GetParameter(name)
+    return self.config[name]
+end
+
+function EuphoriaRagdoll:GetParameters()
+    return deepCopy(self.config)
+end
+
+function EuphoriaRagdoll:SetPreset(name)
+    local preset = PRESETS[name]
+    if not preset then
+        return false, "Unknown preset. Use Soft, Normal, Euphoria, or Heavy."
+    end
+
+    -- Start from a clean baseline so moving Heavy -> Soft (for example) does
+    -- not accidentally retain mass or balance values from the previous preset.
+    self.config = deepCopy(DEFAULTS)
+    for key, value in pairs(preset) do
+        self.config[key] = value
+    end
+    self.activePreset = name
+    self:EnableHotkeys(self.config.Hotkeys)
+
+    if self.state == "RAGDOLL" then
+        self.recoverAt = self.config.AutoRecover
+            and (os.clock() + self.config.AutoRecoverDelay)
+            or nil
+        self:_applyJointSettings()
+        self:_connectImpactDetection()
+    end
+
+    self:_updateUI()
+    return true, "Preset applied: " .. name
+end
+
+function EuphoriaRagdoll:GetStatus()
+    return {
+        state = self.state,
+        isRagdolled = self.state == "RAGDOLL",
+        lastError = self.lastError,
+        lastImpactSpeed = self.lastImpactSpeed,
+        lastImpactPart = self.lastImpactPart,
+        impactCount = self.impactCount or 0,
+        contactCount = self.contactCount or 0,
+        lastContactSpeed = self.lastContactSpeed or 0,
+        lastContactPart = self.lastContactPart,
+        lastContactHit = self.lastContactHit,
+        lastContactAt = self.lastContactAt or 0,
+        elapsed = self.state == "RAGDOLL" and (os.clock() - self.ragdollStartedAt) or 0,
+        preset = self.activePreset or "Custom",
+        parameters = self:GetParameters(),
+    }
+end
+
+function EuphoriaRagdoll:SetVisible(enabled)
+    return self:SetParameter("Visible", enabled)
+end
+
+function EuphoriaRagdoll:SetAutoRecover(enabled, delaySeconds)
+    self:SetParameter("AutoRecover", enabled)
+    if delaySeconds ~= nil then
+        self:SetParameter("AutoRecoverDelay", delaySeconds)
+    end
+    return true
+end
+
+function EuphoriaRagdoll:EnableHotkeys(enabled)
+    self.config.Hotkeys = enabled == true
+    if self.hotkeyConnection then
+        self.hotkeyConnection:Disconnect()
+        self.hotkeyConnection = nil
+    end
+    if enabled then
+        self.hotkeyConnection = UserInputService.InputBegan:Connect(function(input, processed)
+            if processed or UserInputService:GetFocusedTextBox() then return end
+            if input.KeyCode == Enum.KeyCode.R then
+                self:Toggle()
+            elseif input.KeyCode == Enum.KeyCode.T then
+                self:Recover("hotkey")
+            end
+        end)
+    end
+    return true
+end
+
+-- Legacy retained-mode GUI intentionally removed. The Iris frontend below
+-- is the only UI layer; physics controller methods never create ScreenGuis.
+function EuphoriaRagdoll:_updateUI() end
+
+function EuphoriaRagdoll:Destroy()
+    if self._destroyed then return true end
+    self._destroying = true
+
+    local function attempt(callback)
+        local ok, err = pcall(callback)
+        if not ok then
+            warn("[Euphoria] Cleanup step failed: " .. tostring(err))
+        end
+        return ok
+    end
+
+    -- Recover performs the normal rollback (motors, Humanoid, visibility,
+    -- target physics, and engine pose writers). Continue with fallback cleanup
+    -- even if any part of Recover fails.
+    if self.state == "RAGDOLL" or self.state == "PREPARING"
+        or self.state == "ERROR" or self.state == "RECOVERING" then
+        attempt(function() self:Recover("destroy") end)
+    end
+
+    attempt(function() self:_stopRuntimeUpdates() end)
+    attempt(function() self:_setMotorsEnabled(true, true) end)
+    attempt(function() self:_destroyPhysicsObjects() end)
+    attempt(function() self:_restorePhysicalProperties() end)
+    attempt(function() self:_restoreAttachedTargetPhysics() end)
+    attempt(function() self:_restoreSourceVisibility() end)
+    attempt(function() self:_restoreFakeRigVisuals() end)
+    attempt(function() self:_restoreEngineConstraintStates() end)
+    attempt(function() self:_restorePlayerMovement() end)
+    attempt(function() self:_restoreEnginePoseWriters() end)
+
+    -- Final Humanoid rollback protects against a partially failed Recover.
+    local humanoid = self.humanoid
+    local hs = self.humanoidSnapshot
+    if humanoid and humanoid.Parent and hs then
+        attempt(function() humanoid.RequiresNeck = hs.RequiresNeck end)
+        attempt(function() humanoid.BreakJointsOnDeath = hs.BreakJointsOnDeath end)
+        attempt(function() humanoid.AutoRotate = hs.AutoRotate end)
+        attempt(function() humanoid.WalkSpeed = hs.WalkSpeed end)
+        attempt(function() humanoid.JumpPower = hs.JumpPower end)
+        attempt(function() humanoid.JumpHeight = hs.JumpHeight end)
+        attempt(function() humanoid.PlatformStand = hs.PlatformStand end)
+        for _, record in ipairs(hs.stateEnabled or {}) do
+            attempt(function() humanoid:SetStateEnabled(record.state, record.enabled) end)
+        end
+        attempt(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+    end
+
+    if self._simulationRadiusStartedByEuphoria
+        and not self._simulationRadiusWasEnabled
+        and type(self.engine.StopSimulationRadius) == "function" then
+        attempt(function() self.engine:StopSimulationRadius() end)
+    end
+    self._simulationRadiusStartedByEuphoria = false
+
+    if self.hotkeyConnection then
+        attempt(function() self.hotkeyConnection:Disconnect() end)
+        self.hotkeyConnection = nil
+    end
+    if self.Impact then attempt(function() self.Impact:Destroy() end); self.Impact = nil end
+    if self.Contact then attempt(function() self.Contact:Destroy() end); self.Contact = nil end
+    if self.StateChanged then attempt(function() self.StateChanged:Destroy() end); self.StateChanged = nil end
+
+    self._destroyed = true
+    self._destroying = nil
+    self.state = "DESTROYED"
+    return true
+end
+
+-- Bindable signals let other local scripts react without coupling to the GUI.
+-- Example:
+-- euphoria.Impact.Event:Connect(function(info)
+--     print("Impact", info.part.Name, info.hit.Name, info.speed)
+-- end)
+-- euphoria.StateChanged.Event:Connect(function(state)
+--     print("Euphoria state:", state)
+-- end)
+
+local originalNew = EuphoriaRagdoll.new
+EuphoriaRagdoll.new = function(engine, options)
+    local self = originalNew(engine, options)
+    self.Impact = Instance.new("BindableEvent")
+    self.Contact = Instance.new("BindableEvent")
+    self.StateChanged = Instance.new("BindableEvent")
+    return self
+end
+
+EuphoriaRagdoll.Presets = deepCopy(PRESETS)
+EuphoriaRagdoll.Defaults = deepCopy(DEFAULTS)
+EuphoriaRagdoll.Version = "2.2.7-r7-owned-cleanup"
+
+return EuphoriaRagdoll
+end)()
+
+-- The controller is local to this file: no Euphoria source needs to be added to GitHub.
+local irisParent = resolveIrisParent()
+-- Leave Iris's official default theme/configuration untouched. This is the
+-- standard Iris / Dear ImGui appearance, not a custom rethemed clone.
+-- Some executor schedulers create Iris's internal Heartbeat callback from a
+-- task.spawn thread that cannot access GUI Instances (Plugin capability).
+-- Disable Iris's internal event loop and drive cycles from this frontend's
+-- own Heartbeat connection instead; the callbacks then run in this script's
+-- normal execution context.
+Iris.Init(irisParent, false, true)
+if type(Iris.Internal) == "table" then
+    Iris.Internal._fullErrorTracebacks = true
+end
+
+local euphoria = EuphoriaRagdoll.new(reanimatealignengine)
+euphoria:EnableHotkeys(euphoria.config.Hotkeys)
+
+local function getViewportFitSize()
+    local camera = workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
+    -- Keep the Iris window compact. Iris's normal Window scrollbar handles
+    -- the long tab contents; the window itself never starts larger than the
+    -- available viewport (including narrow executor/mobile overlays).
+    local width = math.max(160, math.min(380, viewport.X - 16))
+    local height = math.max(160, math.min(430, viewport.Y - 32))
+    return Vector2.new(width, height)
+end
+local function getViewportFitPosition(size)
+    local camera = workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
+    return Vector2.new(
+        math.max(0, (viewport.X - size.X) * 0.5),
+        math.max(0, (viewport.Y - size.Y) * 0.5)
+    )
+end
+local windowSize = Iris.State(getViewportFitSize())
+local windowPosition = Iris.State(getViewportFitPosition(getViewportFitSize()))
+local windowScrollDistance = Iris.State(0)
+local windowOpenState = Iris.State(true)
+local viewportConnection
+local cameraChangedConnection
+local pendingWindowFit = false
+local pendingWindowToggle = false
+local function updateWindowFit()
+    local size = getViewportFitSize()
+    windowSize:set(size)
+    local camera = workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
+    local current = windowPosition.value
+    local maxX = math.max(0, viewport.X - size.X)
+    local maxY = math.max(0, viewport.Y - size.Y)
+    windowPosition:set(Vector2.new(
+        math.clamp(current.X, 0, maxX),
+        math.clamp(current.Y, 0, maxY)
+    ))
+end
+if workspace.CurrentCamera then
+    viewportConnection = workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+        pendingWindowFit = true
+    end)
+end
+cameraChangedConnection = workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    if viewportConnection then viewportConnection:Disconnect() end
+    local camera = workspace.CurrentCamera
+    if camera then
+        viewportConnection = camera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+            pendingWindowFit = true
+        end)
+    end
+    pendingWindowFit = true
+end)
+local presetState = Iris.State("Normal")
+-- Iris.ComboArray stores the selected ARRAY INDEX, not the selected string.
+local PRESETS = {"Custom", "Soft", "Normal", "Euphoria", "Heavy"}
+local PRESET_INDEX = {Custom = 1, Soft = 2, Normal = 3, Euphoria = 4, Heavy = 5}
+local presetIndexState = Iris.State(PRESET_INDEX.Normal)
+local mirrorState = Iris.State(reanimatealignengine.playerMirrorEnabled == true)
+local statusState = Iris.State("INITIALIZING")
+local lastContactState = Iris.State("No R6 body contact recorded")
+local lastImpactState = Iris.State("No high-speed contact / reflex yet")
+local lastUpdate = 0
+local lastPreset = "Normal"
+local lastMirrorValue = mirrorState.value
+local shuttingDown = false
+local uiDisconnect
+local irisCycleConnection
+local respawnConnection
+local hotkeyConnection
+local cachedStatus = euphoria:GetStatus()
+
+local function closeFrontend()
+    if shuttingDown then return true end
+    shuttingDown = true
+
+    local function attempt(label, callback)
+        local ok, err = pcall(callback)
+        if not ok then
+            warn("[Euphoria] Unload cleanup failed (" .. label .. "): " .. tostring(err))
+        end
+        return ok
+    end
+
+    -- Disconnect callbacks first so Iris cannot schedule another UI frame.
+    if uiDisconnect then
+        attempt("Iris callback", uiDisconnect)
+        uiDisconnect = nil
+    end
+    if irisCycleConnection then
+        attempt("Iris cycle", function() irisCycleConnection:Disconnect() end)
+        irisCycleConnection = nil
+    end
+    if viewportConnection then
+        attempt("viewport connection", function() viewportConnection:Disconnect() end)
+        viewportConnection = nil
+    end
+    if cameraChangedConnection then
+        attempt("camera connection", function() cameraChangedConnection:Disconnect() end)
+        cameraChangedConnection = nil
+    end
+    if respawnConnection then
+        attempt("respawn connection", function() respawnConnection:Disconnect() end)
+        respawnConnection = nil
+    end
+    if hotkeyConnection then
+        attempt("frontend hotkey connection", function() hotkeyConnection:Disconnect() end)
+        hotkeyConnection = nil
+    end
+
+    -- Controller cleanup restores the avatar and destroys its own constraints,
+    -- attachments, collision constraints, event objects and runtime loops.
+    attempt("ragdoll controller", function() euphoria:Destroy() end)
+
+    -- Official Iris Shutdown discards its root widget tree, SelectionImageObject,
+    -- render connection and internal input connections. The direct fallbacks
+    -- cover a partially-built tree if Shutdown itself fails during a UI crash.
+    attempt("Iris GUI", function()
+        local internal = Iris.Internal
+        pcall(function() Iris.Shutdown() end)
+        if type(internal) == "table" then
+            if internal._eventConnection then
+                pcall(function() internal._eventConnection:Disconnect() end)
+                internal._eventConnection = nil
+            end
+            for _, connection in pairs(internal._connections or {}) do
+                pcall(function() connection:Disconnect() end)
+            end
+            local rootInstance = internal._rootInstance
+            if typeof(rootInstance) == "Instance" then
+                pcall(function() rootInstance:Destroy() end)
+            end
+            if internal.SelectionImageObject then
+                pcall(function() internal.SelectionImageObject:Destroy() end)
+                internal.SelectionImageObject = nil
+            end
+        end
+    end)
+
+    -- Restore engine mirror settings changed by this frontend when the engine
+    -- was already running independently before Euphoria was executed.
+    if not engineStartedByThisFrontend then
+        attempt("engine mirror state", function()
+            if initialEngineMirrorEnabled then
+                if type(reanimatealignengine.StartPlayerMirror) == "function" then
+                    reanimatealignengine:StartPlayerMirror()
+                end
+            elseif type(reanimatealignengine.StopPlayerMirror) == "function" then
+                reanimatealignengine:StopPlayerMirror(false)
+            end
+            reanimatealignengine.autoMirror = initialEngineAutoMirror
+        end)
+    end
+
+    -- Only shut down the ReanimateAlignEngine instance this frontend started.
+    -- A pre-existing engine belongs to the user's separate reanimation script.
+    if engineStartedByThisFrontend then
+        attempt("owned ReanimateAlignEngine", function()
+            if type(reanimatealignengine.Shutdown) == "function" then
+                reanimatealignengine:Shutdown()
+            end
+        end)
+        engineStartedByThisFrontend = false
+        if rawget(GLOBAL_ENV, "ReanimateAlignEngine") == reanimatealignengine then
+            pcall(function() rawset(GLOBAL_ENV, "ReanimateAlignEngine", nil) end)
+        end
+        if rawget(_G, "ReanimateAlignEngine") == reanimatealignengine then
+            pcall(function() rawset(_G, "ReanimateAlignEngine", nil) end)
+        end
+    end
+
+    -- Remove published handles only when they still point to this frontend.
+    for _, environment in ipairs({GLOBAL_ENV, _G}) do
+        local current = rawget(environment, "EuphoriaIris")
+        if type(current) == "table" and current.Controller == euphoria then
+            pcall(function() rawset(environment, "EuphoriaIris", nil) end)
+        end
+    end
+    if rawget(GLOBAL_ENV, "Iris") == Iris then
+        pcall(function() rawset(GLOBAL_ENV, "Iris", nil) end)
+    end
+    if rawget(_G, "Iris") == Iris then
+        pcall(function() rawset(_G, "Iris", nil) end)
+    end
+
+    print("[Euphoria] Unload complete: Euphoria-owned UI, connections and instances cleaned up.")
+    return true
+end
+
+local numericControls = {
+    -- key, UI label, minimum, maximum, increment
+    {"JointForce", "Joint muscle torque", 1000, 100000, 500},
+    {"JointMaxVelocity", "Muscle max angular velocity", 5, 120, 1},
+    {"JointResponsiveness", "Muscle responsiveness", 1, 80, 1},
+    {"JointFriction", "Angular damping", 0, 600, 1},
+    {"NeckProtectionMultiplier", "Neck pivot force multiplier", 1, 4, 0.05},
+    {"Density", "Body density", 0.1, 5, 0.05},
+    {"MassScale", "Mass scale", 0.2, 4, 0.05},
+    {"Friction", "Surface friction", 0, 2, 0.01},
+    {"Elasticity", "Elasticity", 0, 1, 0.01},
+    {"BalanceTorque", "Balance torque", 0, 15000, 50},
+    {"BalanceResponsiveness", "Balance responsiveness", 0, 20, 0.1},
+    {"BalanceMaxAngularVelocity", "Balance max angular velocity", 0.5, 30, 0.5},
+    {"ReflexStrength", "Reflex strength", 0, 1.5, 0.01},
+    {"ReflexDuration", "Reflex duration", 0.05, 2, 0.05},
+    {"ReflexFrictionBoost", "Reflex friction boost", 0, 4, 0.05},
+    {"ImpactAbsorption", "Impact absorption", 0, 0.65, 0.01},
+    {"InheritVelocity", "Inherited velocity", 0, 2.5, 0.05},
+    {"ImpactThreshold", "Reflex trigger speed (studs/s)", 2, 100, 1},
+    {"ImpactCooldown", "Impact cooldown", 0.05, 2, 0.05},
+    {"AutoRecoverDelay", "Auto-recover delay", 0.5, 60, 0.5},
+}
+
+local booleanControls = {
+    {"SelfRight", "Self-right balance assist"},
+    {"NeckProtection", "Neck protective reflex"},
+    {"ReflexEnabled", "Enable high-speed contact response"},
+    {"AutoRecover", "Automatic recovery"},
+    {"Visible", "Show physical FakeRig"},
+    {"HideSourceCharacter", "Hide original avatar during ragdoll"},
+    {"Collisions", "Enable body collisions"},
+    {"UseSimulationRadius", "Executor simulation radius (ownership helper)"},
+    {"Hotkeys", "R / T hotkeys"},
+}
+
+local numberStates, boolStates, lastApplied = {}, {}, {}
+local parameters = euphoria:GetParameters()
+for _, record in ipairs(numericControls) do
+    local key = record[1]
+    local initial = tonumber(parameters[key])
+    if not initial or initial ~= initial or initial == math.huge or initial == -math.huge then
+        initial = 0
+    end
+    Iris.PushId("EuphoriaNumberState_" .. key)
+    numberStates[key] = Iris.State(initial)
+    Iris.PopId()
+    lastApplied[key] = initial
+end
+for _, record in ipairs(booleanControls) do
+    local key = record[1]
+    Iris.PushId("EuphoriaBooleanState_" .. key)
+    boolStates[key] = Iris.State(parameters[key])
+    Iris.PopId()
+    lastApplied[key] = parameters[key]
+end
+
+local function setControllerStatus(message)
+    statusState:set(tostring(message or ""))
+end
+
+local function syncControlsFromController(values, activePreset)
+    values = type(values) == "table" and values or {}
+    for _, record in ipairs(numericControls) do
+        local key = record[1]
+        if values[key] ~= nil then
+            numberStates[key]:set(values[key])
+            lastApplied[key] = values[key]
+        end
+    end
+    for _, record in ipairs(booleanControls) do
+        local key = record[1]
+        if values[key] ~= nil then
+            boolStates[key]:set(values[key])
+            lastApplied[key] = values[key]
+        end
+    end
+    activePreset = activePreset or "Custom"
+    presetState:set(activePreset)
+    presetIndexState:set(PRESET_INDEX[activePreset] or PRESET_INDEX.Custom)
+    lastPreset = activePreset
+end
+
+local function markCustomPreset()
+    presetState:set("Custom")
+    presetIndexState:set(PRESET_INDEX.Custom)
+    lastPreset = "Custom"
+end
+
+-- Roblox can revoke Plugin GUI capability from a callback thread after it
+-- executes game-facing module code (notably PlayerModule require during ragdoll).
+-- Every controller/engine operation is therefore executed in its own task.spawn
+-- thread. The Iris callback only consumes plain Lua result tables and renders UI.
+local asyncActionResults = {}
+local pendingAsyncActions = {}
+local function queueControllerAction(actionKey, actionKind, callback, metadata)
+    if pendingAsyncActions[actionKey] or shuttingDown then return false end
+    pendingAsyncActions[actionKey] = true
+    task.spawn(function()
+        local callOk, result, message, values, activePreset = pcall(callback)
+        table.insert(asyncActionResults, {
+            key = actionKey,
+            kind = actionKind,
+            callOk = callOk,
+            result = result,
+            message = message,
+            values = values,
+            activePreset = activePreset,
+            metadata = metadata,
+        })
+    end)
+    return true
+end
+
+local function processAsyncActionResults()
+    while #asyncActionResults > 0 do
+        local result = table.remove(asyncActionResults, 1)
+        pendingAsyncActions[result.key] = nil
+        local operationOk = result.callOk and result.result ~= false
+        local message = result.callOk and result.message or result.result
+
+        if result.kind == "parameter" then
+            local key = result.metadata.key
+            local value = result.metadata.value
+            if operationOk then
+                lastApplied[key] = value
+                if presetState.value ~= "Custom" then
+                    markCustomPreset()
+                end
+            else
+                setControllerStatus("SETTING ERROR: " .. tostring(message))
+                local state = numberStates[key] or boolStates[key]
+                if state then state:set(lastApplied[key]) end
+            end
+        elseif result.kind == "preset" then
+            if operationOk then
+                if type(result.values) == "table" then
+                    syncControlsFromController(result.values, result.activePreset)
+                end
+                setControllerStatus(message)
+            else
+                setControllerStatus("PRESET ERROR: " .. tostring(message))
+            end
+        elseif result.kind == "toggle" or result.kind == "recover" then
+            setControllerStatus(operationOk and message or ("RAGDOLL ERROR: " .. tostring(message)))
+        elseif result.kind == "mirror" then
+            if not operationOk then
+                mirrorState:set(false)
+                lastMirrorValue = false
+                setControllerStatus("PLAYER MIRROR ERROR: " .. tostring(message))
+            else
+                lastMirrorValue = result.metadata.enabled == true
+                setControllerStatus(message or (result.metadata.enabled and "Player Mirror ON" or "Player Mirror OFF"))
+            end
+        end
+    end
+end
+
+local cachedDiagnostics = {motorCount = 0, attachedCount = 0, activeMotorOverrides = 0}
+local cachedEngineReady = false
+local cachedPlayerMirrorEnabled = reanimatealignengine.playerMirrorEnabled == true
+local cachedRigName = "missing"
+local snapshotBusy = false
+local function requestControllerSnapshot()
+    if snapshotBusy or shuttingDown then return end
+    snapshotBusy = true
+    task.spawn(function()
+        local statusOk, info = pcall(function() return euphoria:GetStatus() end)
+        local diagnosticsOk, diagnostics = pcall(function() return reanimatealignengine:GetDiagnostics() end)
+        local readyOk, readyValue = pcall(function() return reanimatealignengine:IsReady() end)
+        local mirrorOk, mirrorValue = pcall(function() return reanimatealignengine.playerMirrorEnabled == true end)
+        local rigOk, rigValue = pcall(function()
+            return reanimatealignengine.rig and reanimatealignengine.rig.Name or "missing"
+        end)
+
+        if statusOk and type(info) == "table" then cachedStatus = info end
+        if diagnosticsOk and type(diagnostics) == "table" then
+            cachedDiagnostics = {
+                motorCount = tonumber(diagnostics.motorCount) or 0,
+                attachedCount = type(diagnostics.attachedParts) == "table" and #diagnostics.attachedParts or 0,
+                activeMotorOverrides = tonumber(diagnostics.activeMotorOverrides) or 0,
+            }
+        end
+        if readyOk then cachedEngineReady = readyValue == true end
+        if mirrorOk then cachedPlayerMirrorEnabled = mirrorValue == true end
+        if rigOk then cachedRigName = tostring(rigValue or "missing") end
+        snapshotBusy = false
+    end)
+end
+
+task.spawn(function()
+    while not shuttingDown do
+        requestControllerSnapshot()
+        task.wait(0.2)
+    end
+end)
+
+local function applyPreset(name)
+    if name == "Custom" then return end
+    queueControllerAction("preset", "preset", function()
+        local ok, message = euphoria:SetPreset(name)
+        return ok, message, euphoria:GetParameters(), euphoria.activePreset
+    end, {name = name})
+end
+
+local function drawSlider(record)
+    local key, label, minValue, maxValue, increment = table.unpack(record)
+    -- Iris 2.5.1 SliderNum signature: Text, Increment, Min, Max.
+    -- Normalize every value explicitly: one malformed config value must not
+    -- make Iris compare a number against a string inside its render cycle.
+    minValue = tonumber(minValue) or 0
+    maxValue = tonumber(maxValue) or 100
+    increment = tonumber(increment) or 1
+    if maxValue < minValue then minValue, maxValue = maxValue, minValue end
+    if increment <= 0 then increment = 1 end
+    local state = numberStates[key]
+    local numericStateValue = tonumber(state.value)
+    if not numericStateValue or numericStateValue ~= numericStateValue then
+        numericStateValue = minValue
+        state:set(numericStateValue)
+    end
+    numericStateValue = math.clamp(numericStateValue, minValue, maxValue)
+    if numericStateValue ~= state.value then state:set(numericStateValue) end
+    Iris.PushId("EuphoriaSlider_" .. key)
+    Iris.SliderNum({tostring(label), increment, minValue, maxValue}, {number = state})
+    Iris.PopId()
+    local value = tonumber(state.value) or minValue
+    if value ~= lastApplied[key] and not pendingAsyncActions["parameter:" .. key] then
+        local requestedValue = tonumber(value) or 0
+        queueControllerAction("parameter:" .. key, "parameter", function()
+            local ok, message = euphoria:SetParameter(key, requestedValue)
+            return ok, message, euphoria:GetParameters(), euphoria.activePreset
+        end, {key = key, value = requestedValue})
+    end
+end
+
+local function drawToggle(record)
+    local key, label = record[1], record[2]
+    local state = boolStates[key]
+    Iris.PushId("EuphoriaToggle_" .. key)
+    Iris.Checkbox({label}, {isChecked = state})
+    Iris.PopId()
+    local value = state.value == true
+    if value ~= lastApplied[key] and not pendingAsyncActions["parameter:" .. key] then
+        local requestedValue = value
+        queueControllerAction("parameter:" .. key, "parameter", function()
+            local ok, message = euphoria:SetParameter(key, requestedValue)
+            return ok, message, euphoria:GetParameters(), euphoria.activePreset
+        end, {key = key, value = requestedValue})
+    end
+end
+
+local function drawControlsFor(keys)
+    for _, key in ipairs(keys) do
+        for _, record in ipairs(numericControls) do
+            if record[1] == key then drawSlider(record) end
+        end
+        for _, record in ipairs(booleanControls) do
+            if record[1] == key then drawToggle(record) end
+        end
+    end
+end
+
+local uiFailureReported = false
+irisCycleConnection = RunService.Heartbeat:Connect(function(deltaTime)
+    if shuttingDown then return end
+    local ok, cycleError = pcall(function()
+        Iris.Internal._cycle(deltaTime)
+    end)
+    if not ok then
+        local internal = Iris.Internal
+        if type(internal) == "table" then
+            internal._stackIndex = 1
+            if type(internal._IDStack) == "table" then
+                table.clear(internal._IDStack)
+                internal._IDStack[1] = "R"
+            end
+            if type(internal._pushedIds) == "table" then
+                table.clear(internal._pushedIds)
+            end
+        end
+        if not uiFailureReported then
+            uiFailureReported = true
+            warn("[Euphoria] Iris cycle failed; closing Euphoria.\n" .. tostring(cycleError))
+            task.defer(closeFrontend)
+        end
+    end
+end)
+
+uiDisconnect = Iris:Connect(function()
+    if shuttingDown then return end
+    local callbackOk, callbackError = xpcall(function()
+    if shuttingDown then return end
+
+    processAsyncActionResults()
+    if pendingWindowFit then
+        pendingWindowFit = false
+        updateWindowFit()
+    end
+    if pendingWindowToggle then
+        pendingWindowToggle = false
+        windowOpenState:set(not windowOpenState.value)
+    end
+
+    local now = os.clock()
+    if now - lastUpdate >= 0.18 then
+        lastUpdate = now
+        local info = cachedStatus or {}
+        local stateLabel = info.state or "UNKNOWN"
+        statusState:set(string.format("STATE: %s   |   PROFILE: %s", stateLabel, info.preset or "Custom"))
+        if info.lastContactSpeed and info.lastContactAt and info.lastContactAt > 0 then
+            lastContactState:set(string.format(
+                "Contacts: %d   |   Last: %s -> %s   |   %.1f studs/s",
+                info.contactCount or 0,
+                tostring(info.lastContactPart or "?"),
+                tostring(info.lastContactHit or "?"),
+                info.lastContactSpeed or 0
+            ))
+        else
+            lastContactState:set("No R6 body contact recorded")
+        end
+        if info.lastImpactSpeed and info.lastImpactSpeed > 0 then
+            lastImpactState:set(string.format(
+                "High-speed contacts: %d   |   Last: %.1f studs/s (%s)",
+                info.impactCount or 0,
+                info.lastImpactSpeed,
+                tostring(info.lastImpactPart or "?")
+            ))
+        else
+            lastImpactState:set("No high-speed contact / reflex yet")
+        end
+    end
+
+    Iris.Window({"EUPHORIA  /  R6 PHYSICAL RAGDOLL"}, {
+        size = windowSize,
+        position = windowPosition,
+        isOpened = windowOpenState,
+        scrollDistance = windowScrollDistance,
+    })
+        Iris.Text({"PHYSICS LAB  •  SOURCE R6 RAGDOLL + FAKE RIG FOLLOW"})
+        Iris.Text({"Resizable window • scroll inside for more controls"})
+        Iris.SeparatorText({"Live state"})
+        Iris.Text({statusState.value})
+        Iris.Text({lastContactState.value})
+        Iris.Text({lastImpactState.value})
+
+        Iris.SameLine()
+            if Iris.Button({"RAGDOLL / TOGGLE"}).clicked() then
+                queueControllerAction("ragdoll-toggle", "toggle", function()
+                    return euphoria:Toggle()
+                end)
+            end
+            if Iris.Button({"RECOVER"}).clicked() then
+                queueControllerAction("ragdoll-recover", "recover", function()
+                    return euphoria:Recover("iris-ui")
+                end)
+            end
+        Iris.End()
+
+        Iris.SeparatorText({"Profile"})
+        -- ComboArray owns its popup's internal Iris.End(); do NOT call End here.
+        Iris.ComboArray({"Physics preset"}, {index = presetIndexState}, PRESETS)
+        local selectedPreset = PRESETS[presetIndexState.value] or "Custom"
+        if selectedPreset ~= lastPreset and not pendingAsyncActions["preset"] then
+            lastPreset = selectedPreset
+            presetState:set(selectedPreset)
+            if selectedPreset ~= "Custom" then applyPreset(selectedPreset) end
+        end
+
+        Iris.TabBar()
+            Iris.Tab({"Overview"})
+                Iris.Text({"Quick controls"})
+                drawControlsFor({"AutoRecover", "AutoRecoverDelay", "SelfRight", "ReflexEnabled", "Visible", "HideSourceCharacter", "Collisions", "UseSimulationRadius"})
+                Iris.SeparatorText({"Player animation"})
+                Iris.Checkbox({"Mirror player animations (R6 → R6)"}, {isChecked = mirrorState})
+                if mirrorState.value ~= lastMirrorValue and not pendingAsyncActions["player-mirror"] then
+                    if euphoria.state == "RAGDOLL" then
+                        lastMirrorValue = mirrorState.value
+                        mirrorState:set(euphoria._savedMirrorEnabled == true)
+                        lastMirrorValue = mirrorState.value
+                        setControllerStatus("Player Mirror is locked during ragdoll; its previous state will be restored")
+                    elseif mirrorState.value then
+                        queueControllerAction("player-mirror", "mirror", function()
+                            return reanimatealignengine:StartPlayerMirror()
+                        end, {enabled = true})
+                    else
+                        queueControllerAction("player-mirror", "mirror", function()
+                            return reanimatealignengine:StopPlayerMirror(true)
+                        end, {enabled = false})
+                    end
+                end
+                Iris.SeparatorText({"Runtime"})
+                Iris.Text({"Ragdoll active: " .. tostring(cachedStatus.isRagdolled)})
+                Iris.Text({"Elapsed: " .. string.format("%.2f s", cachedStatus.elapsed or 0)})
+                Iris.Text({"Contacts observed: " .. tostring(cachedStatus.contactCount or 0)})
+                Iris.Text({"High-speed reflex triggers: " .. tostring(cachedStatus.impactCount or 0)})
+                Iris.Text({"Last contacted part: " .. tostring(cachedStatus.lastContactPart or "--")})
+            Iris.End()
+
+            Iris.Tab({"Joints"})
+                Iris.Text({"Limited BallSocket pivots keep each R6 segment connected; soft AlignOrientation adds muscle-like resistance while the FakeRig preserves fixed bone lengths."})
+                drawControlsFor({"JointForce", "JointMaxVelocity", "JointResponsiveness", "JointFriction"})
+                Iris.SeparatorText({"Neck protection"})
+                drawControlsFor({"NeckProtection", "NeckProtectionMultiplier"})
+            Iris.End()
+
+            Iris.Tab({"Body physics"})
+                Iris.Text({"The real R6 avatar is simulated. The FakeRig remains welded to HumanoidRootPart and keeps every attached map part aligned to the physical pose."})
+                drawControlsFor({"Density", "MassScale", "Friction", "Elasticity", "Collisions", "Visible", "HideSourceCharacter"})
+                Iris.SeparatorText({"Momentum"})
+                drawControlsFor({"InheritVelocity"})
+                Iris.Text({"Higher density and mass increase the inertia of the simulated body."})
+            Iris.End()
+
+            Iris.Tab({"Euphoria"})
+                Iris.Text({"Approximate active-ragdoll response: soft balance, joint damping and impact reflexes."})
+                Iris.SeparatorText({"Balance controller"})
+                drawControlsFor({"SelfRight", "BalanceTorque", "BalanceResponsiveness", "BalanceMaxAngularVelocity"})
+                Iris.SeparatorText({"Muscle / impact reflex"})
+                drawControlsFor({"ReflexEnabled", "ReflexStrength", "ReflexDuration", "ReflexFrictionBoost", "ImpactAbsorption"})
+                Iris.Text({"Contacts are read from real R6 BasePart.Touched events. The threshold is relative speed in studs/s; only fast contacts trigger temporary joint response and mild velocity absorption."})
+                Iris.Text({"This is not a tower game's damage / kill event. It observes actual local R6 body collisions with platforms and map geometry."})
+            Iris.End()
+
+            Iris.Tab({"Recovery & debug"})
+                Iris.SeparatorText({"Recovery"})
+                drawControlsFor({"AutoRecover", "AutoRecoverDelay", "Hotkeys"})
+                Iris.SeparatorText({"Physical contact / reflex trigger"})
+                drawControlsFor({"ImpactThreshold", "ImpactCooldown"})
+                Iris.Text({"Contact counter includes low-speed touches. Reflex counter includes only real body contacts above the trigger speed."})
+                Iris.SeparatorText({"Engine diagnostics"})
+                Iris.Text({"Engine ready: " .. tostring(cachedEngineReady)})
+                Iris.Text({"FakeRig motors: " .. tostring(cachedDiagnostics.motorCount or 0)
+                    .. "  |  attached targets: " .. tostring(cachedDiagnostics.attachedCount or 0)})
+                Iris.Text({"Active motor overrides: " .. tostring(cachedDiagnostics.activeMotorOverrides or 0)})
+                Iris.Text({"Player Mirror: " .. tostring(cachedPlayerMirrorEnabled)})
+                Iris.Text({"FakeRig: " .. tostring(cachedRigName or "missing")})
+                if euphoria.lastError then Iris.Text({"Last error: " .. tostring(euphoria.lastError)}) end
+                Iris.Separator()
+                if Iris.Button({"RESET TO NORMAL PRESET"}).clicked() then
+                    presetState:set("Normal")
+                    presetIndexState:set(PRESET_INDEX.Normal)
+                    lastPreset = "Normal"
+                    applyPreset("Normal")
+                end
+                if Iris.Button({"CLOSE / UNLOAD EUPHORIA"}).clicked() then
+                    task.defer(closeFrontend)
+                end
+            Iris.End()
+        Iris.End()
+    Iris.End()
+    end, debug.traceback)
+    if not callbackOk then
+        -- An exception inside a Window/Tab can interrupt the matching End()
+        -- calls. Reset Iris's stack before returning so it never produces a
+        -- secondary "Too few calls to Iris.End()" error on the same frame.
+        local internal = Iris.Internal
+        if type(internal) == "table" then
+            internal._stackIndex = 1
+            if type(internal._IDStack) == "table" then
+                table.clear(internal._IDStack)
+                internal._IDStack[1] = "R"
+            end
+            if type(internal._pushedIds) == "table" then
+                table.clear(internal._pushedIds)
+            end
+        end
+        if not uiFailureReported then
+            uiFailureReported = true
+            warn("[Euphoria] UI crashed; closing Euphoria to prevent console spam.\n" .. tostring(callbackError))
+            task.defer(closeFrontend)
+        end
+    end
+end)
+
+-- Keep the physical controller bound to the new FakeRig after engine respawn.
+respawnConnection = LocalPlayer.CharacterAdded:Connect(function()
+    if euphoria.state == "RAGDOLL" or euphoria.state == "PREPARING" then
+        pcall(function() euphoria:Recover("character-respawn") end)
+    end
+    task.spawn(function()
+        local isReady = reanimatealignengine:WaitUntilReady(15)
+        if isReady and not shuttingDown then
+            pcall(function() euphoria:_validateRig() end)
+            if euphoria._pendingMirrorRestore then
+                local mirrorOk, mirrorResult = pcall(function()
+                    return reanimatealignengine:StartPlayerMirror()
+                end)
+                -- pcall success only means no Lua error; StartPlayerMirror can
+                -- still return false plus a validation message.
+                if mirrorOk and mirrorResult == true then
+                    euphoria._pendingMirrorRestore = false
+                end
+            end
+            setControllerStatus("Character refreshed • R6 FakeRig ready")
+        end
+    end)
+end)
+
+hotkeyConnection = UserInputService.InputBegan:Connect(function(input, processed)
+    if shuttingDown or processed or UserInputService:GetFocusedTextBox() then return end
+    if input.KeyCode == Enum.KeyCode.F6 then
+        pendingWindowToggle = true
+    end
+end)
+
+-- Expose a tiny handle for other client scripts and debugging.
+local handle = {
+    Engine = reanimatealignengine,
+    Controller = euphoria,
+    Iris = Iris,
+    Close = closeFrontend,
+}
+pcall(function() rawset(GLOBAL_ENV, "EuphoriaIris", handle) end)
+rawset(_G, "EuphoriaIris", handle)
+
+print("[Euphoria] Official Iris 2.5.1 loaded in executor UI. F6 toggles Iris, R ragdolls, T recovers.")
+return handle
