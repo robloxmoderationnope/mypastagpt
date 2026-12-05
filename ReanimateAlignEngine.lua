@@ -109,7 +109,7 @@ local reanimatealignengine = (function()
             maxTorque = 1000000000,
             responsiveness = 200,
             allowAnchoredTargets = true,
-            allowOtherCharacters = false,
+            allowOtherCharacters = true,
             rejectFullyTransparent = true,
         },
 
@@ -180,7 +180,7 @@ local reanimatealignengine = (function()
     -- ENGINE STATE (public tables are intentionally exposed)
     ------------------------------------------------------------------------
     local Engine = {
-        version = "1.1.0",
+        version = "1.1.2",
         config = config,
         defaults = DEFAULT_CONFIG,
         constants = {
@@ -677,11 +677,8 @@ local reanimatealignengine = (function()
         if target:IsDescendantOf(character) then
             return false, "Нельзя прикрепить часть собственного персонажа/FakeRig к самому себе"
         end
-        if config.align.rejectFullyTransparent and target.Transparency >= 1 then
+        if config.align.rejectFullyTransparent and target.Transparency == 1 then
             return false, "Выбранная деталь полностью прозрачна"
-        end
-        if not config.align.allowOtherCharacters and hasHumanoidAncestor(target) then
-            return false, "Выбор частей других персонажей отключён в config.align.allowOtherCharacters"
         end
         if target.Anchored and not config.align.allowAnchoredTargets then
             return false, "Anchored-детали запрещены настройкой allowAnchoredTargets"
@@ -770,10 +767,89 @@ local reanimatealignengine = (function()
         return self:Attach(partName, target)
     end
 
+    -- Exact original selection contract: accept ANY world BasePart except
+    -- Transparency == 1 and this LocalPlayer's own character/FakeRig.
+    -- Mouse.Target remains the preferred path. Some executors/games report nil
+    -- for CanQuery=false parts, so a geometric OBB ray fallback is used only
+    -- when Mouse.Target is unavailable/rejected. This fallback does not filter
+    -- CanCollide, CanQuery, CanTouch, Anchored, Name, or partial transparency.
+    local function rayPartDistance(origin, direction, part, maxDistance)
+        local ok, distance = pcall(function()
+            local cf = part.CFrame
+            local localOrigin = cf:PointToObjectSpace(origin)
+            local localDirection = cf:VectorToObjectSpace(direction)
+            local half = part.Size * 0.5
+            local tMin, tMax = -math.huge, math.huge
+            local axes = {
+                {localOrigin.X, localDirection.X, half.X},
+                {localOrigin.Y, localDirection.Y, half.Y},
+                {localOrigin.Z, localDirection.Z, half.Z},
+            }
+            for _, axis in ipairs(axes) do
+                local o, d, h = axis[1], axis[2], axis[3]
+                if math.abs(d) < 1e-8 then
+                    if o < -h or o > h then return nil end
+                else
+                    local a = (-h - o) / d
+                    local b = ( h - o) / d
+                    if a > b then a, b = b, a end
+                    if a > tMin then tMin = a end
+                    if b < tMax then tMax = b end
+                    if tMin > tMax then return nil end
+                end
+            end
+            if tMax < 0 then return nil end
+            local hitDistance = tMin >= 0 and tMin or tMax
+            if hitDistance > maxDistance then return nil end
+            return hitDistance
+        end)
+        return ok and distance or nil
+    end
+
+    function Engine:PickPartFromMouse(maxDistance)
+        local function selectable(part)
+            return isBasePart(part)
+                and part.Parent ~= nil
+                and part:IsDescendantOf(workspace)
+                and part.Transparency ~= 1
+                and not (character and part:IsDescendantOf(character))
+        end
+
+        local selected
+        pcall(function() selected = mouse.Target end)
+        if selectable(selected) then
+            return selected
+        end
+
+        local unitRay
+        pcall(function() unitRay = mouse.UnitRay end)
+        if not unitRay then return nil end
+
+        local origin = unitRay.Origin
+        local direction = unitRay.Direction
+        if direction.Magnitude < 1e-6 then return nil end
+        direction = direction.Unit
+        local limit = math.clamp(tonumber(maxDistance) or 2048, 1, 8192)
+        local nearest, nearestDistance = nil, limit
+
+        -- This is called only on Tool.Activated, not every frame. It deliberately
+        -- checks all BaseParts so CanQuery=false or non-collidable targets remain
+        -- selectable; the sole transparency rule is exactly Transparency == 1.
+        for _, descendant in ipairs(workspace:GetDescendants()) do
+            if selectable(descendant) then
+                local distance = rayPartDistance(origin, direction, descendant, nearestDistance)
+                if distance and distance < nearestDistance then
+                    nearest, nearestDistance = descendant, distance
+                end
+            end
+        end
+        return nearest
+    end
+
     function Engine:AttachToMouseTarget(partName, options)
         options = options or {}
-        local target = options.target or mouse.Target
-        if not isBasePart(target) then return false, "Mouse target is not a BasePart" end
+        local target = options.target or self:PickPartFromMouse(options.maxDistance)
+        if not isBasePart(target) then return false, "Не найден видимый BasePart под курсором" end
         return self:Attach(
             partName,
             target,
@@ -889,10 +965,16 @@ local reanimatealignengine = (function()
                 tool.Parent = container
 
                 local connection = tool.Activated:Connect(function()
-                    local selected = mouse.Target
+                    local selected = self:PickPartFromMouse()
+                    if not selected then
+                        status("Attach " .. partName .. " failed: no selectable BasePart under cursor (Transparency must not equal 1)")
+                        return
+                    end
                     local ok, message = self:Attach(partName, selected)
                     if not ok then
                         status("Attach " .. partName .. " failed: " .. tostring(message))
+                    else
+                        status(selected.Name .. " → FakeRig." .. partName)
                     end
                 end)
 
