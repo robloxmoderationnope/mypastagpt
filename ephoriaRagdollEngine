@@ -1,6 +1,6 @@
 --[[
     EUPHORIA // IRIS FRONTEND
-    Version: 2.2.7
+    Version: 2.2.7-r20 R6 body-mass locomotion and limb-supported get-up
 
     A local client-side Euphoria-style active-ragdoll approximation for the
     user's ReanimateAlignEngine FakeRig (R6 only). The original engine source
@@ -23,7 +23,10 @@
     visible behaviours with real R6 Motor6D-to-AlignPosition pivot replacement,
     physical material, angular damping, optional soft balance assistance,
     contact/impact response,
-    and recovery controls. Contact events are real source-R6 BasePart.Touched events,
+    procedural walking, obstacle-aware posture, staged get-up, swimming, player-threat guarding,
+    and recovery controls. It uses only the six existing R6 joints; it does not add elbow, wrist,
+    finger, knee, or ankle joints. The full R6 arm/leg segments serve as the available supports.
+    Contact events are real source-R6 BasePart.Touched events,
     not the game's damage or kill event. It is local client physics; server
     replication and network ownership are not guaranteed. The normal PlayerModule
     movement actions are disabled while ragdolled and restored on recovery.
@@ -442,7 +445,7 @@ local JOINTS = {
 -- R6 has six articulated joints. Keep each pivot inside an approximate
 -- anatomical range instead of allowing the limbs to rotate without limits.
 local JOINT_LIMITS = {
-    Root = {upper = 30, twistLower = -25, twistUpper = 25},
+    Root = {upper = 86, twistLower = -78, twistUpper = 78},
     Neck = {upper = 38, twistLower = -45, twistUpper = 45},
     RightShoulder = {upper = 105, twistLower = -90, twistUpper = 90},
     LeftShoulder = {upper = 105, twistLower = -90, twistUpper = 90},
@@ -470,34 +473,46 @@ local JOINT_ALIASES = {
 
 local DEFAULTS = {
     -- Physics material / body feel
-    Density = 0.78,
-    Friction = 0.9,
+    Density = 1.25,
+    Friction = 1.2,
     Elasticity = 0.0,
-    JointFriction = 18, -- global angular damping; 18 ~= old FakeBodyEngine default
-    JointForce = 18000,
-    JointMaxVelocity = 35,
-    JointResponsiveness = 22,
-    MassScale = 1.0,
+    JointFriction = 26,
+    JointForce = 26000,
+    JointMaxVelocity = 40,
+    JointResponsiveness = 18,
+    MassScale = 1.15,
     NeckProtection = true,
     NeckProtectionMultiplier = 1.65,
 
     -- Active-ragdoll approximation: temporary impact reflexes.
     ReflexEnabled = true,
-    ReflexStrength = 0.65,
-    ReflexDuration = 0.55,
-    ReflexFrictionBoost = 2.0,
-    ImpactAbsorption = 0.12,
+    ReflexStrength = 0.82,
+    ReflexDuration = 0.62,
+    ReflexFrictionBoost = 1.8,
+    ImpactAbsorption = 0.045,
 
-    -- Euphoria-like low-strength upright assistance
-    SelfRight = false,
-    BalanceTorque = 1800,
-    BalanceResponsiveness = 3.0,
-    BalanceMaxAngularVelocity = 5,
+    -- Active upright assistance. The controller yields during impacts and flight,
+    -- then progressively helps the body regain a standing posture on contact.
+    SelfRight = true,
+    BalanceTorque = 9000,
+    BalanceResponsiveness = 6.0,
+    BalanceMaxAngularVelocity = 9,
 
     -- Motion / impact
     InheritVelocity = 1.0,
-    ImpactThreshold = 22,
-    ImpactCooldown = 0.25,
+    ImpactThreshold = 9,
+    ImpactCooldown = 0.16,
+    PlayerHitThreshold = 5.5,
+    PlayerHitImpulse = 0.72,
+    LandingImpactThreshold = 8,
+    -- Temporary local injury response. This does not alter Humanoid.Health or
+    -- claim to reproduce server-side damage; it changes gait and muscle effort.
+    ImpactInjuryThreshold = 14,
+    InjuryRecoveryTime = 8,
+    ImpactBraceThreshold = 18,
+    ImpactBraceDuration = 1.85,
+    WaterBuoyancy = 1.0,
+    WaterDrag = 0.85,
     AutoRecover = false,
     AutoRecoverDelay = 8,
 
@@ -526,6 +541,15 @@ local PARAMETER_LIMITS = {
     ReflexDuration = {0.05, 2},
     ReflexFrictionBoost = {0, 4},
     ImpactAbsorption = {0, 0.65},
+    PlayerHitThreshold = {2, 30},
+    PlayerHitImpulse = {0, 2},
+    LandingImpactThreshold = {2, 30},
+    ImpactInjuryThreshold = {4, 60},
+    InjuryRecoveryTime = {1, 30},
+    ImpactBraceThreshold = {6, 70},
+    ImpactBraceDuration = {0.35, 5},
+    WaterBuoyancy = {0.4, 1.1},
+    WaterDrag = {0, 4},
     BalanceTorque = {0, 15000},
     BalanceResponsiveness = {0, 20},
     BalanceMaxAngularVelocity = {0.5, 30},
@@ -541,18 +565,18 @@ local PRESETS = {
         Friction = 0.45,
         Elasticity = 0.01,
         JointForce = 24000, JointMaxVelocity = 45, JointResponsiveness = 18,
-        SelfRight = false,
-        BalanceTorque = 500,
+        SelfRight = true,
+        BalanceTorque = 6000,
         ReflexEnabled = true, ReflexStrength = 0.35,
         ReflexDuration = 0.35, ReflexFrictionBoost = 1.0, ImpactAbsorption = 0.06,
     },
     Normal = {
-        JointFriction = 18,
-        Friction = 0.9,
+        JointFriction = 24,
+        Friction = 1.15,
         Elasticity = 0.0,
-        JointForce = 18000, JointMaxVelocity = 35, JointResponsiveness = 22,
-        SelfRight = false,
-        BalanceTorque = 1800,
+        JointForce = 25000, JointMaxVelocity = 40, JointResponsiveness = 18,
+        SelfRight = true,
+        BalanceTorque = 8500,
         ReflexEnabled = true, ReflexStrength = 0.55,
         ReflexDuration = 0.45, ReflexFrictionBoost = 1.7, ImpactAbsorption = 0.10,
     },
@@ -562,8 +586,8 @@ local PRESETS = {
         Elasticity = 0.015,
         JointForce = 26000, JointMaxVelocity = 42, JointResponsiveness = 17,
         SelfRight = true,
-        BalanceTorque = 2600,
-        BalanceResponsiveness = 2.2,
+        BalanceTorque = 10500,
+        BalanceResponsiveness = 6.5,
         ReflexEnabled = true, ReflexStrength = 0.85,
         ReflexDuration = 0.65, ReflexFrictionBoost = 2.4, ImpactAbsorption = 0.18,
         NeckProtection = true, NeckProtectionMultiplier = 2.1,
@@ -575,8 +599,8 @@ local PRESETS = {
         Friction = 1.0,
         Elasticity = 0,
         JointForce = 14000, JointMaxVelocity = 27, JointResponsiveness = 28,
-        SelfRight = false,
-        BalanceTorque = 0,
+        SelfRight = true,
+        BalanceTorque = 7500,
         ReflexEnabled = true, ReflexStrength = 0.25,
         ReflexDuration = 0.3, ReflexFrictionBoost = 0.8, ImpactAbsorption = 0.04,
     },
@@ -679,6 +703,7 @@ function EuphoriaRagdoll.new(engine, options)
     self.sourceMotors = {}
     self.fakeMotors = {}
     self.motorSnapshots = {}
+    self.muscleTargets = {}
     self.pausedAlignSnapshots = {}
     self.rootWeldSnapshot = nil
     self.rootWeldWasDestroyed = false
@@ -699,6 +724,62 @@ function EuphoriaRagdoll.new(engine, options)
     self._lastReflexAlpha = nil
     self._simulationRadiusWasEnabled = false
     self._simulationRadiusStartedByEuphoria = false
+    self._balanceStaggerUntil = 0
+    self._lastEnvironmentSample = 0
+    self._bodyGrounded = false
+    self._feetGrounded = false
+    self._handGrounded = false
+    self._handSupportPosition = nil
+    self._footSupportPosition = nil
+    self._wasGrounded = false
+    self._airborneSince = nil
+    self._groundHit = nil
+    self._inWater = false
+    self._waterAttachment = nil
+    self._waterForce = nil
+    self._waterForces = {}
+    self._balanceForceAttachment = nil
+    self._balanceForce = nil
+    self._supportPosition = nil
+    self._groundRaycastParams = nil
+    self._waterRaycastParams = nil
+    self._lastPlayerHitAt = 0
+    self._lastPlayerHitBy = nil
+    self._injuries = {}
+    self._impactBrace = nil
+    self._impactBraceUntil = 0
+    -- One short, location-specific defensive pose for the last R6 body impact.
+    self._impactGuard = nil
+    self._lastImpactZone = nil
+    self._lastImpactZoneAt = 0
+    self._guardUntil = 0
+    self._guardSide = 0
+    self._lastThreatScan = 0
+    self._moveDirection = Vector3.zero
+    self._moveMagnitude = 0
+    self._isProceduralWalking = false
+    self._gaitClock = 0
+    self._lastGaitStep = 0
+    self._obstacleCrouch = false
+    self._obstacleNarrow = false
+    self._locomotionForces = {}
+    self._groundedSince = nil
+    self._getUpPhase = nil
+    self._getUpStyle = "front"
+    self._getUpPhaseStarted = 0
+    self._getUpCooldownUntil = 0
+    self._getUpProneTarget = nil
+    self._getUpSideTarget = nil
+    self._swimTarget = nil
+    self._swimTargetAt = 0
+    self._swimClock = 0
+    self._swimDirection = nil
+    self._swimOrientation = nil
+    self._swimClimbing = false
+    self._swimGripActive = false
+    self._swimGripObjects = {}
+    self._swimGripTarget = nil
+    self.lastImpactKind = nil
 
     if type(options) == "table" then
         for key, value in pairs(options) do
@@ -1066,12 +1147,28 @@ function EuphoriaRagdoll:_createJointConstraint(definition)
     joint.Enabled = false
     joint.Parent = part0
 
+    -- Keep motor-target attachments separate from the BallSocket pivot
+    -- attachments. Procedural poses may rotate the muscle target every frame;
+    -- they must never move the anatomical pivot itself.
+    local muscleA0 = Instance.new("Attachment")
+    table.insert(self.attachments, muscleA0)
+    muscleA0.Name = "Euphoria_R6_MuscleA0_" .. definition.key
+    muscleA0.CFrame = (snapshot and snapshot.C0 or motor.C0)
+        * (snapshot and snapshot.Transform or motor.Transform)
+    muscleA0.Parent = part0
+
+    local muscleA1 = Instance.new("Attachment")
+    table.insert(self.attachments, muscleA1)
+    muscleA1.Name = "Euphoria_R6_MuscleA1_" .. definition.key
+    muscleA1.CFrame = snapshot and snapshot.C1 or motor.C1
+    muscleA1.Parent = part1
+
     local muscle = Instance.new("AlignOrientation")
     table.insert(self.constraints, muscle)
     muscle.Name = "Euphoria_R6_Muscle_" .. definition.key
     muscle.Mode = Enum.OrientationAlignmentMode.TwoAttachment
-    muscle.Attachment0 = a0
-    muscle.Attachment1 = a1
+    muscle.Attachment0 = muscleA0
+    muscle.Attachment1 = muscleA1
     muscle.RigidityEnabled = false
     muscle.ReactionTorqueEnabled = true
     muscle.PrimaryAxisOnly = false
@@ -1080,6 +1177,16 @@ function EuphoriaRagdoll:_createJointConstraint(definition)
     muscle.Responsiveness = math.max(5, self.config.JointResponsiveness * 0.25)
     muscle.Enabled = false
     muscle.Parent = part0
+
+    self.muscleTargets = self.muscleTargets or {}
+    self.muscleTargets[definition.key] = {
+        attachment0 = muscleA0,
+        attachment1 = muscleA1,
+        muscle = muscle,
+        c0 = snapshot and snapshot.C0 or motor.C0,
+        c1 = snapshot and snapshot.C1 or motor.C1,
+        baseTransform = snapshot and snapshot.Transform or CFrame.identity,
+    }
 
     return true
 end
@@ -1116,6 +1223,12 @@ function EuphoriaRagdoll:_restorePhysicalProperties()
 end
 
 function EuphoriaRagdoll:_destroyPhysicsObjects()
+    if self._clearSwimGrip then
+        pcall(function() self:_clearSwimGrip() end)
+    end
+    if self._clearImpactBrace then
+        pcall(function() self:_clearImpactBrace() end)
+    end
     -- Use independent protected blocks so one invalid Instance never prevents
     -- the remaining Euphoria-owned objects from being removed.
     for _, object in ipairs(self.constraints or {}) do
@@ -1139,6 +1252,27 @@ function EuphoriaRagdoll:_destroyPhysicsObjects()
         pcall(function() self.balanceAttachment:Destroy() end)
         self.balanceAttachment = nil
     end
+    if self._balanceForce then
+        pcall(function() self._balanceForce:Destroy() end)
+        self._balanceForce = nil
+    end
+    if self._balanceForceAttachment then
+        pcall(function() self._balanceForceAttachment:Destroy() end)
+        self._balanceForceAttachment = nil
+    end
+    for _, entry in ipairs(self._locomotionForces or {}) do
+        pcall(function() if entry.force then entry.force:Destroy() end end)
+        pcall(function() if entry.attachment then entry.attachment:Destroy() end end)
+    end
+    table.clear(self._locomotionForces or {})
+    for _, entry in ipairs(self._waterForces or {}) do
+        pcall(function() if entry.force then entry.force:Destroy() end end)
+        pcall(function() if entry.attachment then entry.attachment:Destroy() end end)
+    end
+    table.clear(self._waterForces or {})
+    self._waterForce = nil
+    self._waterAttachment = nil
+    self.muscleTargets = {}
 end
 
 function EuphoriaRagdoll:_restoreEngineConstraintStates()
@@ -1200,7 +1334,10 @@ function EuphoriaRagdoll:_setMotorsEnabled(enabled, preserveCurrentPose)
 end
 
 function EuphoriaRagdoll:_createBalanceAssist()
-    if not self.config.SelfRight or self.config.BalanceTorque <= 0 then return end
+    local recoveryActive = self._getUpPhase ~= nil
+    local gaitActive = self._isProceduralWalking == true and (self._moveMagnitude or 0) > 0.04
+    if (not self.config.SelfRight or self.config.BalanceTorque <= 0)
+        and not recoveryActive and not gaitActive then return end
     local torso = self.parts.Torso
     if not isBasePart(torso) then return end
 
@@ -1217,23 +1354,330 @@ function EuphoriaRagdoll:_createBalanceAssist()
     align.RigidityEnabled = false
     align.ReactionTorqueEnabled = false
     align.PrimaryAxisOnly = false
-    align.MaxTorque = self.config.BalanceTorque
-    align.MaxAngularVelocity = self.config.BalanceMaxAngularVelocity
-    align.Responsiveness = self.config.BalanceResponsiveness
+    align.MaxTorque = recoveryActive and math.max(self.config.BalanceTorque, 7000)
+        or self.config.BalanceTorque
+    align.MaxAngularVelocity = recoveryActive and 8 or self.config.BalanceMaxAngularVelocity
+    align.Responsiveness = math.clamp(recoveryActive and 9 or self.config.BalanceResponsiveness, 5, 20)
     align.CFrame = self._uprightTarget or CFrame.identity
     align.Parent = torso
 
+    -- A light horizontal PD force keeps the torso's centre of mass over the
+    -- support point between the feet. It is active only while a foot is on the
+    -- floor, and yields during impacts, airborne motion and swimming.
+    local balanceAttachment = Instance.new("Attachment")
+    balanceAttachment.Name = "Euphoria_FootBalanceAttachment"
+    balanceAttachment.Parent = torso
+    self._balanceForceAttachment = balanceAttachment
+
+    local balanceForce = Instance.new("VectorForce")
+    balanceForce.Name = "Euphoria_FootBalance"
+    balanceForce.Attachment0 = balanceAttachment
+    balanceForce.RelativeTo = Enum.ActuatorRelativeTo.World
+    balanceForce.ApplyAtCenterOfMass = true
+    balanceForce.Force = Vector3.zero
+    balanceForce.Parent = torso
+    self._balanceForce = balanceForce
+
+end
+
+-- Drive the torso's centre of mass once. Limb joints and real collision
+-- contacts then transmit movement through the articulated R6 body.
+function EuphoriaRagdoll:_createLocomotionAssist()
+    for _, entry in ipairs(self._locomotionForces or {}) do
+        pcall(function() if entry.force then entry.force:Destroy() end end)
+        pcall(function() if entry.attachment then entry.attachment:Destroy() end end)
+    end
+    self._locomotionForces = {}
+
+    -- One drive force on the torso is intentional. The six R6 segments are
+    -- separate assemblies after Motor6D is disabled; driving every segment
+    -- independently makes the limbs swim in place instead of moving the COM.
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return end
+    local ok, attachment, force = pcall(function()
+        local a = Instance.new("Attachment")
+        a.Name = "Euphoria_LocomotionCoreAttachment"
+        a.Parent = torso
+        local f = Instance.new("VectorForce")
+        f.Name = "Euphoria_ProceduralCoreDrive"
+        f.Attachment0 = a
+        f.RelativeTo = Enum.ActuatorRelativeTo.World
+        f.ApplyAtCenterOfMass = true
+        f.Force = Vector3.zero
+        f.Parent = torso
+        return a, f
+    end)
+    if ok and attachment and force then
+        table.insert(self._locomotionForces, {
+            part = torso,
+            attachment = attachment,
+            force = force,
+        })
+    end
+end
+
+function EuphoriaRagdoll:_updateLocomotionAssist()
+    local torso = self.parts and self.parts.Torso
+    local entry = self._locomotionForces and self._locomotionForces[1]
+    local force = entry and entry.force
+    if not (torso and torso.Parent and force and force.Parent) then return end
+
+    local now = os.clock()
+    local direction = self._moveDirection or Vector3.zero
+    local magnitude = math.clamp(self._moveMagnitude or 0, 0, 1)
+    local grounded = self._bodyGrounded or self._feetGrounded
+    local canDrive = self.state == "RAGDOLL"
+        and magnitude > 0.04 and direction.Magnitude > 0.05
+        and grounded and not self._inWater and not self._getUpPhase
+        and not self._swimClimbing
+        and now >= (self._balanceStaggerUntil or 0)
+        and torso.CFrame.UpVector:Dot(Vector3.yAxis) > 0.48
+
+    local velocity = torso.AssemblyLinearVelocity
+    local planarVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+    local acceleration = Vector3.zero
+
+    if canDrive then
+        local rightInjury = self:_getInjurySeverity("RightLeg", now)
+        local leftInjury = self:_getInjurySeverity("LeftLeg", now)
+        local worstLegInjury = math.max(rightInjury, leftInjury)
+        local desiredSpeed = 9.0 * magnitude * (1 - worstLegInjury * 0.42)
+        if rightInjury > 0.2 and leftInjury > 0.2 then
+            desiredSpeed = desiredSpeed * (1 - math.min(rightInjury, leftInjury) * 0.25)
+        end
+
+        local alongSpeed = planarVelocity:Dot(direction)
+        local lateralVelocity = planarVelocity - direction * alongSpeed
+        acceleration = direction * ((desiredSpeed - alongSpeed) * 5.0)
+            - lateralVelocity * 3.6
+        local maxAcceleration = 34
+        if acceleration.Magnitude > maxAcceleration then
+            acceleration = acceleration.Unit * maxAcceleration
+        end
+    elseif grounded and not self._inWater and not self._getUpPhase
+        and now >= (self._balanceStaggerUntil or 0)
+        and torso.CFrame.UpVector:Dot(Vector3.yAxis) > 0.62 then
+        -- Brake gently only when no movement input is held. Preserve impact
+        -- momentum during a fall or knockdown.
+        acceleration = -planarVelocity * 1.15
+        if acceleration.Magnitude > 7 then acceleration = acceleration.Unit * 7 end
+    end
+
+    -- The force is attached to the torso, but the shoulder/hip/root constraints
+    -- transmit it through the complete articulated R6 chain. Scale by total
+    -- source-body mass so the requested acceleration applies to the whole body,
+    -- not merely to the torso segment. This is horizontal only; no lift is added.
+    local bodyMass = self:_getBodyAssemblyMass()
+    force.Force = acceleration * bodyMass
 end
 
 function EuphoriaRagdoll:_updateBalanceAssist()
-    if self.balanceAlign and self.balanceAlign.Parent then
-        self.balanceAlign.MaxTorque = self.config.BalanceTorque
-        self.balanceAlign.MaxAngularVelocity = self.config.BalanceMaxAngularVelocity
-        self.balanceAlign.Responsiveness = self.config.BalanceResponsiveness
-        self.balanceAlign.Enabled = self.config.SelfRight and self.config.BalanceTorque > 0
-    elseif self.state == "RAGDOLL" and self.config.SelfRight then
-        self:_createBalanceAssist()
+    local getUpPhase = self._getUpPhase
+    -- Keep the real torso collision enabled throughout recovery. Disabling it
+    -- made the chest pass through floors while a separate force tried to lift it.
+    self:_setGetUpTorsoCollisionSuppressed(false)
+    local recoveryActive = self._getUpPhase ~= nil
+    local gaitActive = self._isProceduralWalking == true and (self._moveMagnitude or 0) > 0.04
+    if (not self.config.SelfRight or self.config.BalanceTorque <= 0)
+        and not recoveryActive and not gaitActive then
+        if self.balanceAlign and self.balanceAlign.Parent then
+            self.balanceAlign.Enabled = false
+        end
+        if self._balanceForce and self._balanceForce.Parent then
+            self._balanceForce.Force = Vector3.zero
+        end
+        return
     end
+
+    if not (self.balanceAlign and self.balanceAlign.Parent) then
+        if self.state == "RAGDOLL" then self:_createBalanceAssist() end
+    end
+    local align = self.balanceAlign
+    if not align or not align.Parent then return end
+
+    local now = os.clock()
+    local torque = recoveryActive and math.max(self.config.BalanceTorque, 7000)
+        or (gaitActive and math.max(self.config.BalanceTorque, 4200))
+        or self.config.BalanceTorque
+    local responsiveness = math.clamp((recoveryActive or gaitActive) and 9
+        or self.config.BalanceResponsiveness, 5, 20)
+    local torso = self.parts and self.parts.Torso
+    local upright = self._uprightTarget or CFrame.identity
+    local orientationTarget = upright
+
+    if self._inWater then
+        -- Keep the R6 long axis horizontal and its chest facing down into the
+        -- water. A nearly upright target is what caused the old belly-up float.
+        orientationTarget = self._swimOrientation or upright
+        torque = math.max(torque * 0.78, 4200)
+        responsiveness = math.max(responsiveness, 8)
+    elseif self._swimClimbing then
+        orientationTarget = upright
+        torque = math.max(torque * 0.9, 5200)
+        responsiveness = math.max(responsiveness, 9)
+    elseif self._getUpPhase then
+        local phase = self._getUpPhase
+        local elapsed = now - (self._getUpPhaseStarted or now)
+        local phaseScale = 0.72
+        if phase == "roll" then
+            orientationTarget = self._getUpSideTarget or upright:Lerp(self._getUpProneTarget or upright, 0.58)
+            phaseScale = 0.62
+        elseif phase == "brace" then
+            orientationTarget = self._getUpProneTarget or upright
+            phaseScale = 0.78
+        elseif phase == "push" then
+            local alpha = math.clamp(elapsed / 1.42, 0, 1)
+            orientationTarget = (self._getUpProneTarget or upright):Lerp(upright, 0.12 + 0.78 * alpha)
+            phaseScale = 1.0
+        elseif phase == "kneel" then
+            orientationTarget = (self._getUpProneTarget or upright):Lerp(upright, 0.88)
+            phaseScale = 1.0
+        elseif phase == "stand" then
+            orientationTarget = upright
+            phaseScale = 0.92
+        end
+        torque = torque * phaseScale
+        if phase == "push" then
+            torque = math.max(torque, 8200)
+        elseif phase == "kneel" or phase == "stand" then
+            torque = math.max(torque, 6800)
+        elseif phase == "brace" or phase == "roll" then
+            torque = math.max(torque, 4200)
+        end
+        responsiveness = math.clamp(math.max(8, responsiveness * 0.88), 8, 12)
+    elseif not self._bodyGrounded or now < (self._balanceStaggerUntil or 0) then
+        torque = 0
+    else
+        if self._isProceduralWalking and self._moveDirection
+            and self._moveDirection.Magnitude > 0.05 then
+            orientationTarget = makeOrientationFromLook(self._moveDirection)
+            torque = math.max(torque, 6800)
+            responsiveness = math.max(responsiveness, 8.5)
+        end
+        if torso and torso.Parent then
+            local upDot = torso.CFrame.UpVector:Dot(Vector3.yAxis)
+            if upDot < 0.52 then
+                torque = 0
+            elseif upDot < 0.78 then
+                torque = torque * 0.5
+            end
+        end
+    end
+
+    align.CFrame = orientationTarget
+    align.MaxTorque = math.max(0, torque)
+    local maxAngularVelocity = math.max(self.config.BalanceMaxAngularVelocity, self._inWater and 8 or 0)
+    if self._getUpPhase then maxAngularVelocity = math.min(math.max(maxAngularVelocity, 6), 8.5) end
+    align.MaxAngularVelocity = maxAngularVelocity
+    align.Responsiveness = responsiveness
+    align.Enabled = torque > 0
+
+    local balanceForce = self._balanceForce
+    if balanceForce and balanceForce.Parent and torso and torso.Parent then
+        local velocity = torso.AssemblyLinearVelocity
+        local planarVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+        if self._getUpPhase and not self._inWater then
+            local phase = self._getUpPhase
+            local support = (phase == "brace" or phase == "push")
+                and (self._handSupportPosition or self._supportPosition)
+                or (self._footSupportPosition or self._supportPosition)
+            if support then
+                local offset = Vector3.new(
+                    support.X - torso.Position.X, 0, support.Z - torso.Position.Z
+                )
+                -- Only a small horizontal balance correction is allowed here.
+                -- Vertical rise must come from the arms/legs pushing against
+                -- collision surfaces through the existing R6 shoulder/hip joints.
+                local horizontal = offset * 1.6 - planarVelocity * 0.75
+                if horizontal.Magnitude > 4.5 then horizontal = horizontal.Unit * 4.5 end
+                balanceForce.Force = horizontal * math.max(torso.AssemblyMass, 0.1)
+            else
+                balanceForce.Force = Vector3.zero
+            end
+        elseif self._swimClimbing and not self._inWater then
+            local target = self._swimGripTarget
+            local toward = target and target.Position - torso.Position or Vector3.zero
+            toward = Vector3.new(toward.X, 0, toward.Z)
+            if toward.Magnitude > 0.1 then toward = toward.Unit * 5 else toward = Vector3.zero end
+            local lift = 17 - math.clamp((torso.Position.Y - (target and target.Position.Y or torso.Position.Y)) * 1.2, 0, 8)
+            local horizontal = toward - planarVelocity * 1.25
+            balanceForce.Force = (horizontal + Vector3.new(0, lift, 0))
+                * math.max(torso.AssemblyMass, 0.1)
+        elseif self._feetGrounded and self._supportPosition
+            and not self._inWater and now >= (self._balanceStaggerUntil or 0) then
+            local support = self._supportPosition
+            local offset = Vector3.new(support.X - torso.Position.X, 0, support.Z - torso.Position.Z)
+            local correction = offset * (self._isProceduralWalking and 5.5 or 11)
+                - planarVelocity * (self._isProceduralWalking and 1.15 or 3.8)
+            local maxAcceleration = self._isProceduralWalking and 8 or 15
+            if correction.Magnitude > maxAcceleration then
+                correction = correction.Unit * maxAcceleration
+            end
+            balanceForce.Force = correction * math.max(torso.AssemblyMass, 0.1)
+        else
+            balanceForce.Force = Vector3.zero
+        end
+    end
+end
+
+function EuphoriaRagdoll:_applyMusclePose(offsets, torqueScale, responsivenessScale)
+    local targets = self.muscleTargets or {}
+    torqueScale = torqueScale or 1
+    responsivenessScale = responsivenessScale or 1
+
+    for key, target in pairs(targets) do
+        local attachment0 = target.attachment0
+        local muscle = target.muscle
+        if attachment0 and attachment0.Parent and muscle and muscle.Parent then
+            local offset = offsets and offsets[key] or CFrame.identity
+            -- A temporarily injured limb contributes less active motion. The
+            -- BallSocket remains connected; only its voluntary muscle target is
+            -- softened, so impacts can still move the limb physically.
+            local injuryKey
+            if key == "RightHip" then injuryKey = "RightLeg"
+            elseif key == "LeftHip" then injuryKey = "LeftLeg"
+            elseif key == "RightShoulder" then injuryKey = "RightArm"
+            elseif key == "LeftShoulder" then injuryKey = "LeftArm" end
+            if injuryKey then
+                local injury = self:_getInjurySeverity(injuryKey, os.clock())
+                if injury > 0.01 then
+                    offset = CFrame.identity:Lerp(offset, 1 - injury * 0.72)
+                end
+            end
+            -- All procedural offsets are authored in the character's anatomical
+            -- torso frame (X = forward/back flexion, Y = axial turn, Z = side raise).
+            -- R6 Motor6D C0s for shoulders/hips contain mirrored +/-90 degree
+            -- rotations. Applying the same offset directly in joint space makes
+            -- flexion rotate limbs sideways. Conjugate through the captured joint
+            -- basis so the requested torso-space rotation stays anatomically aligned
+            -- while preserving the original pivot position and the six real R6 joints.
+            local baseFrame = target.c0 * target.baseTransform
+            local jointBasis = baseFrame.Rotation
+            local jointSpaceOffset = jointBasis:Inverse() * offset * jointBasis
+            attachment0.CFrame = baseFrame * jointSpaceOffset
+            local scale = 0.035
+            if key == "Root" then
+                scale = 0.055
+            elseif key == "RightHip" or key == "LeftHip" then
+                scale = 0.09
+            elseif key == "RightShoulder" or key == "LeftShoulder" then
+                scale = 0.075
+            end
+            local getUpBoost = (self._getUpPhase == "push" or self._getUpPhase == "kneel"
+                or self._getUpPhase == "stand") and 1.65
+                or ((self._getUpPhase == "brace" or self._getUpPhase == "roll") and 1.25 or 1)
+            muscle.MaxTorque = self.config.JointForce * scale * torqueScale * getUpBoost
+            muscle.MaxAngularVelocity = math.max(5, self.config.JointMaxVelocity
+                * ((self._getUpPhase and 0.88) or 0.55))
+            muscle.Responsiveness = math.clamp(
+                self.config.JointResponsiveness * (self._getUpPhase and 0.9 or 0.55)
+                    * responsivenessScale, self._getUpPhase and 12 or 4, 30)
+        end
+    end
+end
+
+function EuphoriaRagdoll:_resetMusclePose()
+    self:_applyMusclePose(nil, 1, 1)
 end
 
 function EuphoriaRagdoll:_applyJointSettings()
@@ -1256,18 +1700,593 @@ function EuphoriaRagdoll:_applyJointSettings()
 
         local neckBoost = (definition.key == "Neck" and self.config.NeckProtection)
             and self.config.NeckProtectionMultiplier or 1
+        local injuryKey
+        if definition.key == "RightHip" then injuryKey = "RightLeg"
+        elseif definition.key == "LeftHip" then injuryKey = "LeftLeg"
+        elseif definition.key == "RightShoulder" then injuryKey = "RightArm"
+        elseif definition.key == "LeftShoulder" then injuryKey = "LeftArm" end
+        local injury = injuryKey and self:_getInjurySeverity(injuryKey, os.clock()) or 0
         if joint and joint.Parent then
             safeSet(joint, "MaxFrictionTorque",
-                self.config.JointFriction * 4 * neckBoost * reflexBoost)
+                self.config.JointFriction * 4 * neckBoost * reflexBoost * (1 + injury * 1.25))
         end
         if muscle and muscle.Parent then
-            safeSet(muscle, "MaxTorque", self.config.JointForce * 0.025 * neckBoost * reflexBoost)
-            safeSet(muscle, "MaxAngularVelocity", self.config.JointMaxVelocity * 0.35)
-            safeSet(muscle, "Responsiveness", math.max(5, self.config.JointResponsiveness * 0.25))
+            local muscleScale = (definition.key == "RightHip" or definition.key == "LeftHip")
+                and 0.075 or ((definition.key == "Root" and 0.05) or 0.035)
+            safeSet(muscle, "MaxTorque", self.config.JointForce * muscleScale
+                * neckBoost * reflexBoost * (1 - injury * 0.42))
+            safeSet(muscle, "MaxAngularVelocity", self.config.JointMaxVelocity * 0.45)
+            safeSet(muscle, "Responsiveness", math.max(7, self.config.JointResponsiveness * 0.45))
         end
     end
     self:_updateBalanceAssist()
     self:_applyPhysicalProperties()
+end
+
+function EuphoriaRagdoll:_getBodyAssemblyMass()
+    local totalMass = 0
+    local processed = {}
+    for _, part in ipairs(self._bodyParts or {}) do
+        if part and part.Parent then
+            local assembly = part.AssemblyRootPart or part
+            if not processed[assembly] then
+                processed[assembly] = true
+                totalMass = totalMass + math.max(assembly.AssemblyMass, 0.1)
+            end
+        end
+    end
+    return math.max(totalMass, 0.1)
+end
+
+-- During the actual rise the torso must not remain a large frictional bumper
+-- wedged against the floor. Arms and legs stay collidable and provide support;
+-- restore the torso's exact previous CanCollide value as soon as the phase ends.
+function EuphoriaRagdoll:_setGetUpTorsoCollisionSuppressed(suppressed)
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return end
+
+    if suppressed then
+        if self._getUpTorsoCollisionSnapshot == nil then
+            self._getUpTorsoCollisionSnapshot = torso.CanCollide
+        end
+        if torso.CanCollide then torso.CanCollide = false end
+    elseif self._getUpTorsoCollisionSnapshot ~= nil then
+        torso.CanCollide = self._getUpTorsoCollisionSnapshot
+        self._getUpTorsoCollisionSnapshot = nil
+    end
+end
+
+function EuphoriaRagdoll:_sampleEnvironment(force)
+    local now = os.clock()
+    if not force and now - (self._lastEnvironmentSample or 0) < 0.12 then return end
+    self._lastEnvironmentSample = now
+
+    local character = self.character
+    if not character or not character.Parent then return end
+
+    if not self._groundRaycastParams then
+        self._groundRaycastParams = RaycastParams.new()
+        self._groundRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+        self._groundRaycastParams.IgnoreWater = true
+    end
+    if not self._waterRaycastParams then
+        self._waterRaycastParams = RaycastParams.new()
+        self._waterRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+        self._waterRaycastParams.IgnoreWater = false
+    end
+    local exclusions = {character}
+    if self.engine and self.engine.rig and self.engine.rig.Parent then
+        table.insert(exclusions, self.engine.rig)
+    end
+    self._groundRaycastParams.FilterDescendantsInstances = exclusions
+    self._waterRaycastParams.FilterDescendantsInstances = exclusions
+
+    local function bottomRay(part, distance)
+        if not part or not part.Parent then return nil end
+        local cf, size = part.CFrame, part.Size
+        local halfY = math.abs(cf.UpVector.Y) * size.Y * 0.5
+            + math.abs(cf.RightVector.Y) * size.X * 0.5
+            + math.abs(cf.LookVector.Y) * size.Z * 0.5
+        local origin = part.Position - Vector3.yAxis * halfY + Vector3.yAxis * 0.16
+        return workspace:Raycast(origin, -Vector3.yAxis * distance, self._groundRaycastParams)
+    end
+
+    local function distalEndRay(part, distance)
+        if not part or not part.Parent then return nil end
+        -- R6 arm/leg length runs along local Y. The negative-Y end is the distal
+        -- end; probe down from that point so an extended arm can plant as a unit
+        -- at its end instead of treating the side of the whole box as a hand.
+        local distal = part.CFrame:PointToWorldSpace(Vector3.new(0, -part.Size.Y * 0.46, 0))
+        local origin = distal + Vector3.yAxis * 0.24
+        return workspace:Raycast(origin, -Vector3.yAxis * distance, self._groundRaycastParams)
+    end
+
+    local feetGrounded = false
+    local handGrounded = false
+    local bodyGrounded = false
+    local groundHit = nil
+    local footSupportSum, footSupportCount = Vector3.zero, 0
+    local footSupportBySide = {}
+    local handSupportSum, handSupportCount = Vector3.zero, 0
+    local landingBodyPart, landingDownSpeed = nil, 0
+
+    for _, key in ipairs({"Right Leg", "Left Leg"}) do
+        local limb = self.parts and self.parts[key]
+        local result = distalEndRay(limb, 1.18) or bottomRay(limb, 1.05)
+        if result then
+            feetGrounded = true
+            bodyGrounded = true
+            groundHit = groundHit or result.Instance
+            footSupportSum = footSupportSum + result.Position
+            footSupportCount = footSupportCount + 1
+            footSupportBySide[key] = result.Position
+            local downSpeed = math.max(0, -self.parts[key].AssemblyLinearVelocity.Y)
+            if downSpeed > landingDownSpeed then
+                landingDownSpeed = downSpeed
+                landingBodyPart = self.parts[key]
+            end
+        end
+    end
+    -- The old controller only considered the feet as support. When lying down
+    -- that left the get-up force with no real support point, so the arms merely
+    -- waved. R6 arm segments now count as temporary hand/forearm braces.
+    for _, key in ipairs({"Right Arm", "Left Arm"}) do
+        local limb = self.parts and self.parts[key]
+        local result = distalEndRay(limb, 1.78) or bottomRay(limb, 1.45)
+        if result then
+            handGrounded = true
+            bodyGrounded = true
+            groundHit = groundHit or result.Instance
+            handSupportSum = handSupportSum + result.Position
+            handSupportCount = handSupportCount + 1
+            local downSpeed = math.max(0, -self.parts[key].AssemblyLinearVelocity.Y)
+            if downSpeed > landingDownSpeed then
+                landingDownSpeed = downSpeed
+                landingBodyPart = self.parts[key]
+            end
+        end
+    end
+    if not bodyGrounded then
+        for _, part in ipairs(self.bodyPartList or {}) do
+            if part ~= self.parts.HumanoidRootPart then
+                local result = bottomRay(part, 0.72)
+                if result then
+                    bodyGrounded = true
+                    groundHit = result.Instance
+                    break
+                end
+            end
+        end
+    end
+
+    local inWater = false
+    if self.humanoid and self.humanoid.Parent
+        and safeGet(self.humanoid, "FloorMaterial", nil) == Enum.Material.Water then
+        inWater = true
+    end
+
+    -- Raycasts catch exposed water surfaces; ReadVoxels also detects a body
+    -- already submerged inside Terrain water, where no surface is crossed.
+    if not inWater then
+        local torso = self.parts and self.parts.Torso
+        local waterParams = self._waterRaycastParams
+        if torso and torso.Parent then
+            local overlapParams = OverlapParams.new()
+            overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+            overlapParams.FilterDescendantsInstances = exclusions
+            local overlapOk, overlappingParts = pcall(function()
+                return workspace:GetPartBoundsInBox(torso.CFrame,
+                    torso.Size + Vector3.new(0.8, 0.8, 0.8), overlapParams)
+            end)
+            if overlapOk then
+                for _, overlappingPart in ipairs(overlappingParts) do
+                    if overlappingPart.Material == Enum.Material.Water then
+                        inWater = true
+                        break
+                    end
+                end
+            end
+
+            local directions = {
+                Vector3.new(0, -1, 0), Vector3.new(0, 1, 0),
+                Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0),
+                Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
+            }
+            if not inWater then
+                for _, direction in ipairs(directions) do
+                    local result = workspace:Raycast(torso.Position, direction * 1.8, waterParams)
+                    if result and result.Material == Enum.Material.Water then
+                        inWater = true
+                        break
+                    end
+                end
+            end
+
+            if not inWater then
+                local ok, materials, occupancy = pcall(function()
+                    local half = Vector3.new(2, 3, 2)
+                    local region = Region3.new(torso.Position - half, torso.Position + half):ExpandToGrid(4)
+                    return workspace.Terrain:ReadVoxels(region, 4)
+                end)
+                if ok and materials and occupancy then
+                    for x = 1, #materials do
+                        for y = 1, #materials[x] do
+                            for z = 1, #materials[x][y] do
+                                if materials[x][y][z] == Enum.Material.Water
+                                    and (occupancy[x][y][z] or 0) > 0.12 then
+                                    inWater = true
+                                    break
+                                end
+                            end
+                            if inWater then break end
+                        end
+                        if inWater then break end
+                    end
+                end
+            end
+        end
+    end
+
+    self._feetGrounded = feetGrounded
+    self._handGrounded = handGrounded
+    self._footSupportPosition = footSupportCount > 0 and (footSupportSum / footSupportCount) or nil
+    self._footSupportBySide = footSupportBySide
+    self._groundContactBodyPart = landingBodyPart
+    self._groundContactDownSpeed = landingDownSpeed
+    self._handSupportPosition = handSupportCount > 0 and (handSupportSum / handSupportCount) or nil
+    self._bodyGrounded = bodyGrounded
+    self._groundHit = groundHit
+    -- During the push-up phase the hands are the primary support even if the
+    -- feet still brush the ground. During kneeling/standing, prefer the feet.
+    if (self._getUpPhase == "brace" or self._getUpPhase == "push") and handSupportCount > 0 then
+        self._supportPosition = self._handSupportPosition
+    else
+        local rightInjury = self:_getInjurySeverity("RightLeg", now)
+        local leftInjury = self:_getInjurySeverity("LeftLeg", now)
+        if rightInjury > leftInjury + 0.12 and footSupportBySide["Left Leg"] then
+            self._supportPosition = footSupportBySide["Left Leg"]
+        elseif leftInjury > rightInjury + 0.12 and footSupportBySide["Right Leg"] then
+            self._supportPosition = footSupportBySide["Right Leg"]
+        else
+            self._supportPosition = self._footSupportPosition or self._handSupportPosition
+        end
+    end
+    self._inWater = inWater
+
+    if bodyGrounded then
+        if self._airborneSince then
+            local airtime = now - self._airborneSince
+            if airtime >= 0.18 then
+                local downSpeed = self._groundContactDownSpeed or 0
+                local landingPart = self._groundContactBodyPart or self.parts.Torso
+                if downSpeed >= (self.config.LandingImpactThreshold or 8) then
+                    self:_handleImpact(landingPart, groundHit, Vector3.new(0, -downSpeed, 0),
+                        downSpeed, now, "landing", false)
+                end
+            end
+        end
+        self._airborneSince = nil
+    else
+        self._airborneSince = self._airborneSince or now
+    end
+    self._wasGrounded = bodyGrounded
+end
+
+function EuphoriaRagdoll:_createWaterAssist()
+    self._waterForces = {}
+    self._waterForce = nil
+    self._waterAttachment = nil
+
+    local torso = self.parts and self.parts.Torso
+    if not torso or not torso.Parent then return end
+
+    local seen = {}
+    local torsoAssembly = torso.AssemblyRootPart or torso
+    for _, part in ipairs(self._bodyParts or {}) do
+        if part and part.Parent then
+            local assembly = part.AssemblyRootPart or part
+            if not seen[assembly] then
+                seen[assembly] = true
+                local attachment = Instance.new("Attachment")
+                attachment.Name = "Euphoria_WaterAttachment_" .. tostring(#self._waterForces + 1)
+                attachment.Parent = assembly
+
+                local force = Instance.new("VectorForce")
+                force.Name = "Euphoria_WaterForce_" .. tostring(#self._waterForces + 1)
+                force.Attachment0 = attachment
+                force.RelativeTo = Enum.ActuatorRelativeTo.World
+                force.ApplyAtCenterOfMass = true
+                force.Force = Vector3.zero
+                force.Parent = assembly
+
+                local entry = {part = assembly, attachment = attachment, force = force}
+                table.insert(self._waterForces, entry)
+                if assembly == torsoAssembly then
+                    self._waterForce = force
+                    self._waterAttachment = attachment
+                end
+            end
+        end
+    end
+
+    if not self._waterForce then
+        local attachment = Instance.new("Attachment")
+        attachment.Name = "Euphoria_WaterAttachment_Torso"
+        attachment.Parent = torso
+        local force = Instance.new("VectorForce")
+        force.Name = "Euphoria_WaterForce_Torso"
+        force.Attachment0 = attachment
+        force.RelativeTo = Enum.ActuatorRelativeTo.World
+        force.ApplyAtCenterOfMass = true
+        force.Force = Vector3.zero
+        force.Parent = torso
+        self._waterAttachment = attachment
+        self._waterForce = force
+        table.insert(self._waterForces, {part = torso, attachment = attachment, force = force})
+    end
+end
+
+function EuphoriaRagdoll:_clearSwimGrip()
+    for _, object in ipairs(self._swimGripObjects or {}) do
+        pcall(function() if object and object.Parent then object:Destroy() end end)
+    end
+    table.clear(self._swimGripObjects or {})
+    self._swimGripActive = false
+    self._swimGripTarget = nil
+    self._swimClimbing = false
+end
+
+function EuphoriaRagdoll:_tryCreateSwimGrip(target)
+    if self._swimGripActive or type(target) ~= "table" then return self._swimGripActive end
+    local part = target.part
+    if not (part and part.Parent and part:IsA("BasePart") and part.CanCollide) then
+        return false
+    end
+
+    local worldPoint = target.position
+    local localPoint = part.CFrame:PointToObjectSpace(worldPoint)
+    local half = part.Size * 0.5
+    localPoint = Vector3.new(
+        math.clamp(localPoint.X, -math.max(0, half.X - 0.08), math.max(0, half.X - 0.08)),
+        math.clamp(localPoint.Y, -math.max(0, half.Y - 0.08), math.max(0, half.Y - 0.08)),
+        math.clamp(localPoint.Z, -math.max(0, half.Z - 0.08), math.max(0, half.Z - 0.08))
+    )
+    -- Place the hand targets just outside the hit face, not inside the part.
+    if target.normal and target.normal.Magnitude > 0.1 then
+        localPoint = localPoint + part.CFrame:VectorToObjectSpace(target.normal.Unit) * 0.14
+    end
+
+    local made = 0
+    for index, key in ipairs({"Right Arm", "Left Arm"}) do
+        local arm = self.parts and self.parts[key]
+        if arm and arm.Parent then
+            local handLocal = Vector3.new(0, -arm.Size.Y * 0.46, 0)
+            local handWorld = arm.CFrame:PointToWorldSpace(handLocal)
+            local targetWorld = part.CFrame:PointToWorldSpace(localPoint)
+                + part.CFrame.RightVector * (index == 1 and -0.38 or 0.38)
+            if (handWorld - targetWorld).Magnitude <= 4.6 then
+                local ok = pcall(function()
+                    local handAttachment = Instance.new("Attachment")
+                    handAttachment.Name = "Euphoria_SwimHandGrip"
+                    handAttachment.Position = handLocal
+                    handAttachment.Parent = arm
+
+                    local targetAttachment = Instance.new("Attachment")
+                    targetAttachment.Name = "Euphoria_SwimShoreGrip"
+                    targetAttachment.Position = part.CFrame:PointToObjectSpace(targetWorld)
+                    targetAttachment.Parent = part
+
+                    local align = Instance.new("AlignPosition")
+                    align.Name = "Euphoria_SwimClimbGrip"
+                    align.Mode = Enum.PositionAlignmentMode.TwoAttachment
+                    align.Attachment0 = handAttachment
+                    align.Attachment1 = targetAttachment
+                    align.ApplyAtCenterOfMass = false
+                    align.RigidityEnabled = false
+                    align.ReactionForceEnabled = false
+                    align.MaxForce = math.max(arm.AssemblyMass * workspace.Gravity * 12, 6500)
+                    align.MaxVelocity = 14
+                    align.Responsiveness = 18
+                    align.Parent = arm
+
+                    table.insert(self._swimGripObjects, handAttachment)
+                    table.insert(self._swimGripObjects, targetAttachment)
+                    table.insert(self._swimGripObjects, align)
+                    made = made + 1
+                end)
+                if not ok then
+                    -- A failed grip is non-fatal; the swim controller keeps
+                    -- driving toward shore without attaching to unsupported parts.
+                end
+            end
+        end
+    end
+
+    if made > 0 then
+        self._swimGripActive = true
+        self._swimGripTarget = part
+        self._swimClimbing = true
+        return true
+    end
+    return false
+end
+
+function EuphoriaRagdoll:_findNearestDryTarget()
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return nil end
+    if not self._waterRaycastParams then
+        self._waterRaycastParams = RaycastParams.new()
+        self._waterRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+        self._waterRaycastParams.IgnoreWater = false
+    end
+
+    local exclusions = {self.character}
+    if self.engine and self.engine.rig and self.engine.rig.Parent then
+        table.insert(exclusions, self.engine.rig)
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LOCAL_PLAYER and player.Character then
+            table.insert(exclusions, player.Character)
+        end
+    end
+    self._waterRaycastParams.FilterDescendantsInstances = exclusions
+
+    local bestTarget = nil
+    local bestDistance = math.huge
+    local heading = self._uprightTarget and self._uprightTarget.LookVector
+        or (workspace.CurrentCamera and workspace.CurrentCamera.CFrame.LookVector)
+        or Vector3.new(0, 0, -1)
+    heading = Vector3.new(heading.X, 0, heading.Z)
+    if heading.Magnitude < 0.05 and workspace.CurrentCamera then
+        heading = Vector3.new(workspace.CurrentCamera.CFrame.LookVector.X, 0,
+            workspace.CurrentCamera.CFrame.LookVector.Z)
+    end
+    if heading.Magnitude < 0.05 then heading = Vector3.new(0, 0, -1) end
+    heading = heading.Unit
+    local radii = {7, 11, 16, 23, 32, 44, 58}
+    local directions = 28
+    local origin = torso.Position
+    for _, radius in ipairs(radii) do
+        for i = 0, directions - 1 do
+            local angle = (math.pi * 2 * i) / directions
+            local direction = Vector3.new(math.cos(angle), 0, math.sin(angle))
+            local candidate = origin + direction * radius
+            local rayOrigin = candidate + Vector3.new(0, 38, 0)
+            local result = workspace:Raycast(rayOrigin, Vector3.new(0, -82, 0), self._waterRaycastParams)
+            if result and result.Material ~= Enum.Material.Water and result.Normal.Y > 0.55 then
+                local flat = Vector3.new(result.Position.X - origin.X, 0, result.Position.Z - origin.Z)
+                local distance = flat.Magnitude
+                local approachDot = flat.Magnitude > 0.05 and flat.Unit:Dot(heading) or -1
+                -- Prefer dry ground in front of the swimmer. A side/back target
+                -- may still guide swimming, but is never used as a handhold.
+                local score = distance + math.max(0, 0.58 - approachDot) * 7.5
+                if score < bestDistance then
+                    bestDistance = score
+                    local hitPart = result.Instance and result.Instance:IsA("BasePart")
+                        and result.Instance or nil
+                    bestTarget = {
+                        position = result.Position + Vector3.new(0, 0.35, 0),
+                        part = hitPart,
+                        normal = result.Normal,
+                        approachDot = approachDot,
+                    }
+                end
+            end
+        end
+        if bestTarget then break end
+    end
+    return bestTarget
+end
+
+function EuphoriaRagdoll:_updateWaterAssist(dt)
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return end
+
+    local now = os.clock()
+    local isSwimming = self._inWater == true
+    local upDot = torso.CFrame.UpVector:Dot(Vector3.yAxis)
+
+    if isSwimming then
+        if not self._swimTarget or now - (self._swimTargetAt or 0) > 0.95 then
+            self._swimTarget = self:_findNearestDryTarget()
+            self._swimTargetAt = now
+        end
+    end
+
+    local driveDirection = Vector3.zero
+    local closeToBank = false
+    if isSwimming and self._swimTarget then
+        local delta = self._swimTarget.position - torso.Position
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        local distance = flat.Magnitude
+        if distance > 0.8 then driveDirection = flat.Unit end
+        closeToBank = distance <= 5.5
+        if closeToBank and self._swimTarget.part
+            and (self._swimTarget.approachDot or 0) > 0.42 then
+            self:_tryCreateSwimGrip(self._swimTarget)
+        end
+    end
+
+    if isSwimming and driveDirection.Magnitude < 0.01 then
+        local look = torso.CFrame.LookVector
+        local flatLook = Vector3.new(look.X, 0, look.Z)
+        driveDirection = flatLook.Magnitude > 0.1 and flatLook.Unit or Vector3.new(0, 0, -1)
+    end
+
+    if isSwimming then
+        self._swimDirection = driveDirection
+        if self._swimGripActive then
+            self._swimOrientation = self._uprightTarget or makeOrientationFromLook(driveDirection)
+            self._swimClimbing = true
+        else
+            -- Torso local Y is the head-to-hip axis. Aim that axis along the
+            -- shoreline and point the chest down, giving a real prone swim pose.
+            self._swimOrientation = CFrame.lookAt(Vector3.zero, -Vector3.yAxis, driveDirection)
+            self._swimClimbing = false
+        end
+    elseif self._swimGripActive then
+        self._swimDirection = nil
+        self._swimOrientation = self._uprightTarget or CFrame.identity
+        self._swimClimbing = not (self._feetGrounded and upDot > 0.72)
+        if not self._swimClimbing then
+            self:_clearSwimGrip()
+            self._swimTarget = nil
+            self._swimTargetAt = 0
+            self._swimOrientation = nil
+        end
+    else
+        self._swimDirection = nil
+        self._swimOrientation = nil
+        self._swimTarget = nil
+        self._swimTargetAt = 0
+        self._swimClimbing = false
+    end
+
+    local torsoAssembly = torso.AssemblyRootPart or torso
+    local mainMass = math.max(torsoAssembly.AssemblyMass, 0.1)
+    local velocity = torsoAssembly.AssemblyLinearVelocity
+    local desiredVelocity = Vector3.zero
+    if isSwimming and driveDirection.Magnitude > 0.01 then
+        if self._swimGripActive or closeToBank then
+            desiredVelocity = driveDirection * 2.1 + Vector3.new(0, 3.8, 0)
+        else
+            desiredVelocity = driveDirection * 5.2 + Vector3.new(0, 0.35, 0)
+        end
+    end
+    local swimForce = Vector3.zero
+    if isSwimming then
+        local acceleration = (desiredVelocity - velocity) * 2.35
+        if acceleration.Magnitude > 15 then acceleration = acceleration.Unit * 15 end
+        swimForce = acceleration * mainMass
+    end
+
+    local processed = {}
+    for _, entry in ipairs(self._waterForces or {}) do
+        local assembly = entry.part
+        local force = entry.force
+        if assembly and assembly.Parent and force and force.Parent then
+            local mass = math.max(assembly.AssemblyMass, 0.1)
+            if isSwimming then
+                local buoyancy = mass * workspace.Gravity * self.config.WaterBuoyancy
+                local propulsion = assembly == torsoAssembly and swimForce or Vector3.zero
+                force.Force = Vector3.new(propulsion.X, buoyancy + propulsion.Y, propulsion.Z)
+            else
+                force.Force = Vector3.zero
+            end
+            if isSwimming and not processed[assembly] then
+                processed[assembly] = true
+                local alpha = math.clamp((dt or 0) * self.config.WaterDrag, 0, 0.075)
+                local linear = assembly.AssemblyLinearVelocity
+                local angular = assembly.AssemblyAngularVelocity
+                if linear.Magnitude > 0.05 then
+                    pcall(function() assembly:ApplyImpulse(-linear * mass * alpha) end)
+                end
+                if angular.Magnitude > 0.05 then
+                    pcall(function() assembly:ApplyAngularImpulse(-angular * mass * alpha * 0.32) end)
+                end
+            end
+        end
+    end
 end
 
 function EuphoriaRagdoll:_getReflexAlpha(now)
@@ -1280,13 +2299,435 @@ function EuphoriaRagdoll:_getReflexAlpha(now)
     return math.clamp(alpha, 0, 1)
 end
 
-function EuphoriaRagdoll:_handleImpact(part, hit, relativeVelocity, speed, now)
+function EuphoriaRagdoll:_getInjurySeverity(key, now)
+    local record = self._injuries and self._injuries[key]
+    if not record then return 0 end
+    now = now or os.clock()
+    local duration = math.max((record.expires or now) - (record.started or now), 0.05)
+    local remaining = (record.expires or now) - now
+    if remaining <= 0 then
+        self._injuries[key] = nil
+        self._injurySettingsDirty = true
+        return 0
+    end
+    return math.clamp((record.severity or 0) * (remaining / duration), 0, 1)
+end
+
+function EuphoriaRagdoll:_updateInjuryState(now)
+    now = now or os.clock()
+    for key in pairs(self._injuries or {}) do
+        self:_getInjurySeverity(key, now)
+    end
+    local rightLeg = self:_getInjurySeverity("RightLeg", now)
+    local leftLeg = self:_getInjurySeverity("LeftLeg", now)
+    if math.max(rightLeg, leftLeg) < 0.04 then
+        self._limpSide = nil
+    elseif rightLeg > leftLeg then
+        self._limpSide = "RightLeg"
+    else
+        self._limpSide = "LeftLeg"
+    end
+    if self._injurySettingsDirty then
+        self._injurySettingsDirty = false
+        if self.state == "RAGDOLL" then self:_applyJointSettings() end
+    end
+end
+
+function EuphoriaRagdoll:_registerImpactInjury(part, speed, now)
+    if not part or not part.Parent or speed < (self.config.ImpactInjuryThreshold or 14) then
+        return false
+    end
+
+    local name = part.Name
+    local key
+    if name == "Right Leg" then key = "RightLeg"
+    elseif name == "Left Leg" then key = "LeftLeg"
+    elseif name == "Right Arm" then key = "RightArm"
+    elseif name == "Left Arm" then key = "LeftArm"
+    elseif name == "Torso" then key = "Torso"
+    elseif name == "Head" then key = "Head" end
+    if not key then return false end
+
+    local threshold = self.config.ImpactInjuryThreshold or 14
+    local severity = math.clamp(0.18 + (speed - threshold) / math.max(threshold * 1.45, 1), 0.18, 1)
+    local previous = self._injuries[key]
+    if previous and (previous.expires or 0) > now then
+        severity = math.max(severity, (previous.severity or 0) * 0.82)
+    end
+    local duration = (self.config.InjuryRecoveryTime or 8) * (0.55 + severity * 0.9)
+    self._injuries[key] = {
+        severity = severity,
+        started = now,
+        expires = now + duration,
+    }
+
+    if key == "RightLeg" or key == "LeftLeg" then
+        self._limpSide = key
+        self._getUpCooldownUntil = math.max(self._getUpCooldownUntil or 0,
+            now + 0.35 + severity * 0.65)
+        self._balanceStaggerUntil = math.max(self._balanceStaggerUntil or 0,
+            now + 0.28 + severity * 0.55)
+    elseif key == "RightArm" or key == "LeftArm" then
+        self._guardSide = key == "RightArm" and 1 or -1
+    elseif key == "Torso" or key == "Head" then
+        self._getUpCooldownUntil = math.max(self._getUpCooldownUntil or 0,
+            now + 0.4 + severity * 0.75)
+    end
+
+    self._lastInjuryKey = key
+    self._lastInjurySeverity = severity
+    self._lastInjuryAt = now
+    return true
+end
+
+-- R6 has six physical impact regions. For Torso, estimate the contact patch
+-- from the other part's centre projected onto the struck R6 box, then split it
+-- into chest/abdomen and left/centre/right. Touched does not expose a true
+-- manifold point, so this is the closest stable local estimate available.
+function EuphoriaRagdoll:_classifyR6ImpactZone(part, hit)
+    if not (part and part.Parent and part:IsA("BasePart")) then
+        return nil
+    end
+
+    local supported = {
+        ["Head"] = true,
+        ["Torso"] = true,
+        ["Right Arm"] = true,
+        ["Left Arm"] = true,
+        ["Right Leg"] = true,
+        ["Left Leg"] = true,
+    }
+    if not supported[part.Name] then return nil end
+
+    local localPoint = Vector3.zero
+    local worldPoint = part.Position
+    if hit and hit:IsA("BasePart") then
+        local hitLocal = part.CFrame:PointToObjectSpace(hit.Position)
+        local half = part.Size * 0.5
+        localPoint = Vector3.new(
+            math.clamp(hitLocal.X, -half.X, half.X),
+            math.clamp(hitLocal.Y, -half.Y, half.Y),
+            math.clamp(hitLocal.Z, -half.Z, half.Z)
+        )
+        worldPoint = part.CFrame:PointToWorldSpace(localPoint)
+    end
+
+    if part.Name == "Head" then
+        return "Head", "Center", localPoint, worldPoint
+    elseif part.Name == "Torso" then
+        local verticalRatio = localPoint.Y / math.max(part.Size.Y * 0.5, 0.1)
+        local zone = verticalRatio >= 0.12 and "Chest"
+            or (verticalRatio <= -0.16 and "Abdomen" or "Torso")
+        local side = localPoint.X <= -0.10 and "Left"
+            or (localPoint.X >= 0.10 and "Right" or "Center")
+        return zone, side, localPoint, worldPoint
+    elseif part.Name == "Right Arm" then
+        return "RightArm", "Right", localPoint, worldPoint
+    elseif part.Name == "Left Arm" then
+        return "LeftArm", "Left", localPoint, worldPoint
+    elseif part.Name == "Right Leg" then
+        return "RightLeg", "Right", localPoint, worldPoint
+    elseif part.Name == "Left Leg" then
+        return "LeftLeg", "Left", localPoint, worldPoint
+    end
+    return nil
+end
+
+function EuphoriaRagdoll:_startImpactGuard(zone, side, localPoint, worldPoint, speed, now, kind)
+    local minimumSpeed = math.max((self.config.ImpactThreshold or 9) * 0.82, 6.5)
+    if not zone or speed < minimumSpeed then return false end
+
+    local severity = math.clamp(
+        0.28 + (speed - minimumSpeed) / math.max(minimumSpeed * 2.0, 1),
+        0.28,
+        1
+    )
+    local rightArmInjury = self:_getInjurySeverity("RightArm", now)
+    local leftArmInjury = self:_getInjurySeverity("LeftArm", now)
+    local guardArm
+
+    if zone == "Head" then
+        guardArm = "Both"
+    elseif zone == "RightArm" then
+        guardArm = "Left"
+    elseif zone == "LeftArm" then
+        guardArm = "Right"
+    elseif zone == "Chest" or zone == "Abdomen" or zone == "Torso" then
+        -- Cover the struck side with the opposite arm, crossing the chest.
+        if side == "Left" then
+            guardArm = "Right"
+        elseif side == "Right" then
+            guardArm = "Left"
+        else
+            guardArm = rightArmInjury <= leftArmInjury and "Right" or "Left"
+        end
+    elseif zone == "RightLeg" then
+        guardArm = "Left"
+    elseif zone == "LeftLeg" then
+        guardArm = "Right"
+    end
+
+    local duration
+    if zone == "Head" then
+        duration = 1.05 + severity * 0.70
+    elseif zone == "Chest" or zone == "Abdomen" or zone == "Torso" then
+        duration = 0.78 + severity * 0.58
+    else
+        duration = 0.68 + severity * 0.48
+    end
+
+    self._impactGuard = {
+        zone = zone,
+        side = side or "Center",
+        arm = guardArm or "Both",
+        localPoint = localPoint or Vector3.zero,
+        worldPoint = worldPoint or (self.parts and self.parts.Torso and self.parts.Torso.Position),
+        severity = severity,
+        kind = kind or "world",
+        started = now,
+        expires = now + duration,
+    }
+    self._lastImpactZone = zone .. (side and side ~= "Center" and (" / " .. side) or "")
+    self._lastImpactZoneAt = now
+
+    -- A new body impact interrupts recovery; the body must settle before it
+    -- attempts another get-up sequence.
+    self._getUpPhase = nil
+    self._getUpCooldownUntil = math.max(self._getUpCooldownUntil or 0,
+        now + 0.18 + severity * 0.34)
+    self._balanceStaggerUntil = math.max(self._balanceStaggerUntil or 0,
+        now + 0.16 + severity * 0.32)
+    return true
+end
+
+function EuphoriaRagdoll:_clearImpactBrace()
+    local brace = self._impactBrace
+    self._impactBrace = nil
+    self._impactBraceUntil = 0
+    if brace and brace.objects then
+        for _, object in ipairs(brace.objects) do
+            pcall(function() if object and object.Parent then object:Destroy() end end)
+        end
+    end
+end
+
+function EuphoriaRagdoll:_isStableBraceSurface(part)
+    if not (part and part.Parent and part:IsA("BasePart") and part.CanCollide) then
+        return false
+    end
+    if self.character and part:IsDescendantOf(self.character) then return false end
+    if self.engine and self.engine.rig and part:IsDescendantOf(self.engine.rig) then return false end
+    local model = part:FindFirstAncestorOfClass("Model")
+    if model and model:FindFirstChildOfClass("Humanoid") then return false end
+    local assembly = part.AssemblyRootPart or part
+    if assembly.Anchored then return true end
+    return assembly.AssemblyLinearVelocity.Magnitude < 0.35
+        and assembly.AssemblyAngularVelocity.Magnitude < 0.45
+end
+
+function EuphoriaRagdoll:_findImpactBraceSurface(impactedPart, hit, relativeVelocity, kind)
+    if self:_isStableBraceSurface(hit) then return hit end
+    if not (impactedPart and impactedPart.Parent) then return nil end
+
+    local exclusions = {self.character}
+    if self.engine and self.engine.rig and self.engine.rig.Parent then
+        table.insert(exclusions, self.engine.rig)
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player.Character then table.insert(exclusions, player.Character) end
+    end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclusions
+    params.IgnoreWater = true
+
+    local direction = relativeVelocity or Vector3.zero
+    if kind == "player" then direction = -direction end
+    if direction.Magnitude < 0.08 then
+        direction = impactedPart.CFrame.LookVector
+    else
+        direction = direction.Unit
+    end
+    local right = impactedPart.CFrame.RightVector
+    local directions = {
+        direction,
+        (direction + Vector3.yAxis * 0.18).Unit,
+        (direction + right * 0.45).Unit,
+        (direction - right * 0.45).Unit,
+        Vector3.new(0, -1, 0),
+    }
+    for _, rayDirection in ipairs(directions) do
+        local result = workspace:Raycast(impactedPart.Position, rayDirection * 3.8, params)
+        if result and self:_isStableBraceSurface(result.Instance) then
+            return result.Instance
+        end
+    end
+    return nil
+end
+
+function EuphoriaRagdoll:_tryCreateImpactBrace(impactedPart, hit, relativeVelocity, speed, now, kind)
+    if speed < (self.config.ImpactBraceThreshold or 18) then return false end
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return false end
+
+    local surface = self:_findImpactBraceSurface(impactedPart, hit, relativeVelocity, kind)
+    if not surface then return false end
+
+    local candidates = {}
+    for _, item in ipairs({
+        {key = "Right Arm", side = "Right", injury = "RightArm"},
+        {key = "Left Arm", side = "Left", injury = "LeftArm"},
+    }) do
+        local arm = self.parts and self.parts[item.key]
+        if arm and arm.Parent then
+            local palmLocal = Vector3.new(0, -arm.Size.Y * 0.43, 0)
+            local palmWorld = arm.CFrame:PointToWorldSpace(palmLocal)
+            local pointLocal = surface.CFrame:PointToObjectSpace(palmWorld)
+            local half = surface.Size * 0.5
+            local clamped = Vector3.new(
+                math.clamp(pointLocal.X, -half.X, half.X),
+                math.clamp(pointLocal.Y, -half.Y, half.Y),
+                math.clamp(pointLocal.Z, -half.Z, half.Z)
+            )
+            local delta = pointLocal - clamped
+            local normalLocal
+            if delta.Magnitude > 0.025 then
+                normalLocal = delta.Unit
+            else
+                local faceDistances = {
+                    {value = half.X - math.abs(pointLocal.X), axis = Vector3.new(pointLocal.X >= 0 and 1 or -1, 0, 0)},
+                    {value = half.Y - math.abs(pointLocal.Y), axis = Vector3.new(0, pointLocal.Y >= 0 and 1 or -1, 0)},
+                    {value = half.Z - math.abs(pointLocal.Z), axis = Vector3.new(0, 0, pointLocal.Z >= 0 and 1 or -1)},
+                }
+                table.sort(faceDistances, function(a, b) return a.value < b.value end)
+                normalLocal = faceDistances[1].axis
+            end
+            local targetLocal = clamped + normalLocal * 0.07
+            local targetWorld = surface.CFrame:PointToWorldSpace(targetLocal)
+            local distance = (palmWorld - targetWorld).Magnitude
+            local injury = self:_getInjurySeverity(item.injury, now)
+            if distance <= 4.1 and injury < 0.78 then
+                table.insert(candidates, {
+                    arm = arm,
+                    side = item.side,
+                    injury = injury,
+                    palmLocal = palmLocal,
+                    targetLocal = targetLocal,
+                    distance = distance,
+                })
+            end
+        end
+    end
+    if #candidates == 0 then return false end
+    table.sort(candidates, function(a, b)
+        local scoreA = a.distance + a.injury * 2.8
+        local scoreB = b.distance + b.injury * 2.8
+        return scoreA < scoreB
+    end)
+    local chosen = candidates[1]
+
+    self:_clearImpactBrace()
+    local createdObjects = {}
+    local ok = pcall(function()
+        local handAttachment = Instance.new("Attachment")
+        handAttachment.Name = "Euphoria_ImpactBraceHand"
+        handAttachment.Position = chosen.palmLocal
+        handAttachment.Parent = chosen.arm
+        table.insert(createdObjects, handAttachment)
+
+        local targetAttachment = Instance.new("Attachment")
+        targetAttachment.Name = "Euphoria_ImpactBraceSurface"
+        targetAttachment.Position = chosen.targetLocal
+        targetAttachment.Parent = surface
+        table.insert(createdObjects, targetAttachment)
+
+        local align = Instance.new("AlignPosition")
+        align.Name = "Euphoria_ImpactBrace"
+        align.Mode = Enum.PositionAlignmentMode.TwoAttachment
+        align.Attachment0 = handAttachment
+        align.Attachment1 = targetAttachment
+        align.ApplyAtCenterOfMass = false
+        align.RigidityEnabled = false
+        align.ReactionForceEnabled = false
+        align.MaxForce = math.max(chosen.arm.AssemblyMass * workspace.Gravity * 14, 6200)
+        align.MaxVelocity = 22
+        align.Responsiveness = 17
+        align.Parent = chosen.arm
+        table.insert(createdObjects, align)
+    end)
+    if not ok then
+        for _, object in ipairs(createdObjects) do
+            pcall(function() object:Destroy() end)
+        end
+        return false
+    end
+
+    local duration = self.config.ImpactBraceDuration or 1.85
+    self._impactBrace = {
+        side = chosen.side,
+        arm = chosen.arm,
+        target = surface,
+        objects = createdObjects,
+        started = now,
+        expires = now + duration,
+    }
+    self._impactBraceUntil = now + duration
+    self._guardSide = chosen.side == "Right" and 1 or -1
+    return true
+end
+
+function EuphoriaRagdoll:_updateImpactBrace(now)
+    local brace = self._impactBrace
+    if not brace then return false end
+    if self._inWater then
+        self:_clearImpactBrace()
+        return false
+    end
+    if now >= (brace.expires or self._impactBraceUntil or 0)
+        or not (brace.arm and brace.arm.Parent and brace.target and brace.target.Parent) then
+        self:_clearImpactBrace()
+        return false
+    end
+    return true
+end
+
+function EuphoriaRagdoll:_handleImpact(part, hit, relativeVelocity, speed, now, kind, skipAbsorption)
+    kind = kind or "world"
     self._impactDebounce = now
     self.lastImpact = math.clamp(speed / math.max(self.config.ImpactThreshold, 1), 0, 5)
     self.lastImpactSpeed = speed
-    self.lastImpactPart = part.Name
+    self.lastImpactPart = part and part.Name or "?"
     self.lastImpactAt = now
+    self.lastImpactKind = kind
     self.impactCount = (self.impactCount or 0) + 1
+
+    local registeredInjury = self:_registerImpactInjury(part, speed, now)
+    local impactZone, impactSide, impactLocalPoint, impactWorldPoint =
+        self:_classifyR6ImpactZone(part, hit)
+    self._lastImpactZone = impactZone or (part and part.Name) or "unknown"
+    self._lastImpactZoneAt = now
+    self:_startImpactGuard(impactZone, impactSide, impactLocalPoint,
+        impactWorldPoint, speed, now, kind)
+
+    -- A head strike prioritizes a two-arm head cover rather than tethering one
+    -- arm to the surface that caused the collision. Other impacts retain the
+    -- existing physical brace/grab behavior.
+    local braceCreated = false
+    if impactZone == "Head" then
+        -- Release any previous one-hand brace so both arms can protect the head.
+        self:_clearImpactBrace()
+    else
+        braceCreated = self:_tryCreateImpactBrace(part, hit, relativeVelocity, speed, now, kind)
+    end
+    self._lastImpactBraceCreated = braceCreated == true
+    if braceCreated and self._impactGuard and self._impactGuard.zone ~= "Head" then
+        -- Keep the arm already attached to the surface as the active bracing arm.
+        self._impactGuard.arm = self._impactBrace.side
+    end
+    if speed >= (self.config.ImpactBraceThreshold or 18) then
+        self._getUpPhase = nil
+        self._getUpCooldownUntil = math.max(self._getUpCooldownUntil or 0, now + 0.42)
+    end
 
     local reflexAlpha = 0
     if self.config.ReflexEnabled then
@@ -1299,17 +2740,34 @@ function EuphoriaRagdoll:_handleImpact(part, hit, relativeVelocity, speed, now)
         self._reflexActiveUntil = now + self.config.ReflexDuration
         self._reflexStrengthNow = self.config.ReflexStrength * reflexAlpha
 
-        -- Mild impulse absorption approximates a protective muscle response.
-        -- It only affects this local R6 body part, never the impact target.
-        local absorb = math.clamp(self.config.ImpactAbsorption * self._reflexStrengthNow, 0, 0.65)
-        if absorb > 0 and relativeVelocity.Magnitude > 0.001 and part and part.Parent then
+        -- Do not cancel an incoming player's impulse: player impacts are applied
+        -- separately to the local body assembly and must be allowed to knock it down.
+        local absorb = skipAbsorption and 0
+            or math.clamp(self.config.ImpactAbsorption * self._reflexStrengthNow, 0, 0.35)
+        if absorb > 0 and relativeVelocity and relativeVelocity.Magnitude > 0.001
+            and part and part.Parent then
             pcall(function()
                 local mass = part.AssemblyMass
                 part:ApplyImpulse(-relativeVelocity.Unit * mass * speed * absorb)
             end)
         end
         self:_applyJointSettings()
+    elseif registeredInjury then
+        self:_applyJointSettings()
     end
+
+    if kind == "player" then
+        self._guardUntil = math.max(self._guardUntil or 0, now + 0.62)
+        self._balanceStaggerUntil = math.max(self._balanceStaggerUntil or 0,
+            now + math.clamp(0.38 + speed / 65, 0.38, 1.1))
+    elseif kind == "landing" then
+        self._balanceStaggerUntil = math.max(self._balanceStaggerUntil or 0,
+            now + math.clamp(0.08 + speed / 160, 0.08, 0.38))
+    elseif speed >= self.config.ImpactThreshold * 1.8 then
+        self._balanceStaggerUntil = math.max(self._balanceStaggerUntil or 0,
+            now + math.clamp(0.12 + speed / 110, 0.12, 0.5))
+    end
+    self:_updateBalanceAssist()
 
     local eventInfo = {
         part = part,
@@ -1317,9 +2775,61 @@ function EuphoriaRagdoll:_handleImpact(part, hit, relativeVelocity, speed, now)
         speed = speed,
         intensity = self.lastImpact,
         reflex = reflexAlpha,
+        kind = kind,
         time = now,
     }
     if self.Impact then self.Impact:Fire(eventInfo) end
+end
+
+function EuphoriaRagdoll:_handlePlayerImpact(part, hit, attackerPlayer, now)
+    if not part or not part.Parent or not hit or not hit.Parent then return false end
+
+    local incoming = hit.AssemblyLinearVelocity - part.AssemblyLinearVelocity
+    local speed = incoming.Magnitude
+    local hitName = string.lower(hit.Name or "")
+    local targetName = string.lower(part.Name or "")
+    local isLegContact = hitName:find("leg", 1, true) or hitName:find("foot", 1, true)
+    local isUpperBody = targetName == "head" or targetName == "torso"
+    local isStomp = isLegContact and isUpperBody
+        and hit.Position.Y > part.Position.Y + math.max(0.1, part.Size.Y * 0.12)
+
+    if speed < self.config.PlayerHitThreshold and not isStomp then return false end
+
+    local direction
+    if isStomp then
+        direction = Vector3.new(0, -1, 0)
+    elseif incoming.Magnitude > 0.1 then
+        direction = incoming.Unit
+    else
+        local away = part.Position - hit.Position
+        direction = away.Magnitude > 0.1 and away.Unit or part.CFrame.LookVector
+    end
+
+    local effectiveSpeed = math.max(speed, isStomp and 10 or self.config.PlayerHitThreshold)
+    local impulseSpeed = math.clamp(effectiveSpeed * self.config.PlayerHitImpulse, 4, 42)
+    local assemblyMass = math.max(part.AssemblyMass, 0.1)
+    local impulse = direction * assemblyMass * impulseSpeed
+    local contactPosition = (part.Position + hit.Position) * 0.5
+    pcall(function()
+        part:ApplyImpulseAtPosition(impulse, contactPosition)
+    end)
+
+    self._lastPlayerHitAt = now
+    self._lastPlayerHitBy = attackerPlayer and attackerPlayer.Name or "player"
+    local torso = self.parts and self.parts.Torso
+    if torso and torso.Parent then
+        local side = (hit.Position - torso.Position):Dot(torso.CFrame.RightVector)
+        self._guardSide = side < -0.25 and -1 or (side > 0.25 and 1 or 0)
+    end
+    self._guardUntil = now + 0.72
+    if effectiveSpeed >= 8 then
+        self._getUpPhase = nil
+        self._getUpCooldownUntil = now + 0.55
+    end
+    self._balanceStaggerUntil = math.max(self._balanceStaggerUntil or 0,
+        now + math.clamp(0.38 + effectiveSpeed / 65, 0.38, 1.1))
+    self:_handleImpact(part, hit, -incoming, effectiveSpeed, now, "player", true)
+    return true
 end
 
 function EuphoriaRagdoll:_connectImpactDetection()
@@ -1367,11 +2877,21 @@ function EuphoriaRagdoll:_connectImpactDetection()
                     end
                 end
 
-                -- Only high-speed contacts trigger the optional Euphoria-style
-                -- damping/absorption response. This is not a game damage hook.
-                if speed >= self.config.ImpactThreshold
+                -- Other players can physically stagger this local ragdoll. The
+                -- impulse is applied only to our own body assembly; it does not
+                -- attempt to move or modify the other player's character.
+                local attackerCharacter = hit:FindFirstAncestorOfClass("Model")
+                local attackerHumanoid = attackerCharacter
+                    and attackerCharacter:FindFirstChildOfClass("Humanoid")
+                local attackerPlayer = attackerHumanoid
+                    and Players:GetPlayerFromCharacter(attackerCharacter)
+                if attackerPlayer and attackerPlayer ~= LOCAL_PLAYER then
+                    if now - (self._lastPlayerHitAt or 0) >= 0.12 then
+                        self:_handlePlayerImpact(part, hit, attackerPlayer, now)
+                    end
+                elseif speed >= self.config.ImpactThreshold
                     and now - self._impactDebounce >= self.config.ImpactCooldown then
-                    self:_handleImpact(part, hit, relativeVelocity, speed, now)
+                    self:_handleImpact(part, hit, relativeVelocity, speed, now, "world", false)
                 end
             end)
             table.insert(self._impactConnections, connection)
@@ -1404,9 +2924,9 @@ function EuphoriaRagdoll:_syncFakeRigPose()
 end
 
 function EuphoriaRagdoll:_disablePlayerMovement()
-    -- Disable the stock PlayerModule controls when present. Some executors or
-    -- games replace PlayerModule, so the ContextActionService/Humanoid lock
-    -- below remains the fallback.
+    -- Keep PlayerModule's input reader alive: its GetMoveVector supports keyboard,
+    -- gamepad and mobile thumbstick. Humanoid movement is still locked below;
+    -- the procedural force controller consumes this vector and drives the body.
     self._controlsSnapshot = nil
     local playerScripts = LOCAL_PLAYER and LOCAL_PLAYER:FindFirstChildOfClass("PlayerScripts")
     local playerModuleScript = playerScripts and playerScripts:FindFirstChild("PlayerModule")
@@ -1415,37 +2935,21 @@ function EuphoriaRagdoll:_disablePlayerMovement()
         if ok and type(playerModule) == "table" and type(playerModule.GetControls) == "function" then
             local controlsOk, controls = pcall(function() return playerModule:GetControls() end)
             if controlsOk and controls then
-                local wasEnabled = controls.enabled ~= false
-                self._controlsSnapshot = { controls = controls, wasEnabled = wasEnabled }
-                if wasEnabled and type(controls.Disable) == "function" then
-                    pcall(function() controls:Disable() end)
-                end
+                self._controlsSnapshot = {
+                    controls = controls,
+                    wasEnabled = controls.enabled ~= false,
+                }
+                -- Deliberately do not call Controls:Disable().
             end
         end
     end
 
-    -- Sink Roblox's standard movement actions at high priority. This prevents
-    -- the default control scripts from continuing to steer the physical body.
+    -- Remove a stale movement sink from an earlier copy. The Humanoid is forced
+    -- into Physics and receives Move(Vector3.zero), but controls remain readable.
     self._movementActionName = self._movementActionName
         or ("Euphoria_R6_BlockMovement_" .. tostring(LOCAL_PLAYER.UserId))
-    local sink = function()
-        return Enum.ContextActionResult.Sink
-    end
-    pcall(function()
-        ContextActionService:UnbindAction(self._movementActionName)
-        ContextActionService:BindActionAtPriority(
-            self._movementActionName,
-            sink,
-            false,
-            Enum.ContextActionPriority.High.Value + 1000,
-            Enum.PlayerActions.CharacterForward,
-            Enum.PlayerActions.CharacterBackward,
-            Enum.PlayerActions.CharacterLeft,
-            Enum.PlayerActions.CharacterRight,
-            Enum.PlayerActions.CharacterJump
-        )
-        self._movementActionBound = true
-    end)
+    pcall(function() ContextActionService:UnbindAction(self._movementActionName) end)
+    self._movementActionBound = false
 end
 
 function EuphoriaRagdoll:_restorePlayerMovement()
@@ -1457,9 +2961,144 @@ function EuphoriaRagdoll:_restorePlayerMovement()
     local snapshot = self._controlsSnapshot
     self._controlsSnapshot = nil
     if snapshot and snapshot.wasEnabled and snapshot.controls
+        and snapshot.controls.enabled == false
         and type(snapshot.controls.Enable) == "function" then
         pcall(function() snapshot.controls:Enable() end)
     end
+end
+
+function EuphoriaRagdoll:_readMovementInput()
+    local input = Vector3.zero
+    local cameraRelative = true
+    local controls = self._controlsSnapshot and self._controlsSnapshot.controls
+
+    if controls and type(controls.GetMoveVector) == "function" then
+        local ok, value = pcall(function() return controls:GetMoveVector() end)
+        if ok and typeof(value) == "Vector3" then input = value end
+
+        -- GetMoveVector belongs to the active controller. Query that controller
+        -- for the coordinate-space flag; ControlModule itself may not expose it.
+        local activeController
+        if type(controls.GetActiveController) == "function" then
+            local controllerOk, result = pcall(function() return controls:GetActiveController() end)
+            if controllerOk then activeController = result end
+        end
+        if activeController and type(activeController.IsMoveVectorCameraRelative) == "function" then
+            local relativeOk, relative = pcall(function()
+                return activeController:IsMoveVectorCameraRelative()
+            end)
+            if relativeOk then cameraRelative = relative == true end
+        elseif type(controls.IsMoveVectorCameraRelative) == "function" then
+            local relativeOk, relative = pcall(function()
+                return controls:IsMoveVectorCameraRelative()
+            end)
+            if relativeOk then cameraRelative = relative == true end
+        end
+    end
+
+    -- Keyboard fallback also works if a game replaces PlayerModule.
+    if input.Magnitude < 0.04 then
+        local x, z = 0, 0
+        if UserInputService:IsKeyDown(Enum.KeyCode.A) then x = x - 1 end
+        if UserInputService:IsKeyDown(Enum.KeyCode.D) then x = x + 1 end
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) then z = z - 1 end
+        if UserInputService:IsKeyDown(Enum.KeyCode.S) then z = z + 1 end
+        input = Vector3.new(x, 0, z)
+        cameraRelative = true
+    end
+
+    local localDirection = Vector3.new(input.X, 0, input.Z)
+    local magnitude = math.clamp(localDirection.Magnitude, 0, 1)
+    if magnitude < 0.04 then return Vector3.zero, 0 end
+    if localDirection.Magnitude > 1 then localDirection = localDirection.Unit end
+
+    local worldDirection = localDirection
+    local camera = workspace.CurrentCamera
+    if cameraRelative and camera then
+        -- Project movement onto the camera's flattened horizontal basis.
+        -- PlayerModule uses negative Z for forward input. The older matrix
+        -- shortcut inverted both axes for the default Roblox camera, so W
+        -- drove the ragdoll backwards and A/D were mirrored.
+        local forward = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
+        local right = Vector3.new(camera.CFrame.RightVector.X, 0, camera.CFrame.RightVector.Z)
+        if forward.Magnitude > 0.001 and right.Magnitude > 0.001 then
+            forward = forward.Unit
+            right = right.Unit
+            worldDirection = right * localDirection.X + forward * (-localDirection.Z)
+        else
+            local fallbackForward = self._uprightTarget and self._uprightTarget.LookVector
+                or (self.playerRoot and self.playerRoot.CFrame.LookVector)
+                or Vector3.new(0, 0, -1)
+            fallbackForward = Vector3.new(fallbackForward.X, 0, fallbackForward.Z)
+            if fallbackForward.Magnitude < 0.05 then fallbackForward = Vector3.new(0, 0, -1) end
+            fallbackForward = fallbackForward.Unit
+            local fallbackRight = fallbackForward:Cross(Vector3.yAxis).Unit
+            worldDirection = fallbackRight * localDirection.X + fallbackForward * (-localDirection.Z)
+        end
+    end
+    -- When cameraRelative is false, the PlayerModule controller already gives
+    -- world-space movement (e.g. click-to-move). Do not rotate it through HRP.
+    worldDirection = Vector3.new(worldDirection.X, 0, worldDirection.Z)
+    if worldDirection.Magnitude < 0.04 then return Vector3.zero, 0 end
+    return worldDirection.Unit, magnitude
+end
+
+function EuphoriaRagdoll:_adaptMovementForObstacles(direction)
+    if not direction or direction.Magnitude < 0.05 then
+        return Vector3.zero, false, false, 1
+    end
+    local torso = self.parts and self.parts.Torso
+    local params = self._groundRaycastParams
+    if not (torso and torso.Parent and params) then
+        return direction, false, false, 1
+    end
+
+    local origin = torso.Position + Vector3.new(0, 0.25, 0)
+    local highOrigin = origin + Vector3.new(0, 1.20, 0)
+    local lowHit = workspace:Raycast(origin, direction * 2.8, params)
+    local highHit = workspace:Raycast(highOrigin, direction * 2.45, params)
+    local function blocking(result)
+        if not result then return false end
+        local instance = result.Instance
+        return instance == workspace.Terrain
+            or (instance and instance:IsA("BasePart") and instance.CanCollide)
+    end
+    if not blocking(lowHit) then lowHit = nil end
+    if not blocking(highHit) then highHit = nil end
+
+    local right = Vector3.yAxis:Cross(direction)
+    if right.Magnitude < 0.05 then right = torso.CFrame.RightVector end
+    right = right.Unit
+    local leftLane = workspace:Raycast(origin - right * 0.78, direction * 1.9, params)
+    local rightLane = workspace:Raycast(origin + right * 0.78, direction * 1.9, params)
+    local narrow = blocking(leftLane) and blocking(rightLane)
+        and leftLane.Distance < 1.65 and rightLane.Distance < 1.65
+    local crouch = highHit ~= nil and lowHit == nil
+    local speedScale = crouch and 0.62 or (narrow and 0.68 or 1)
+
+    -- If the chest is blocked, select the clearer of two small forward arcs.
+    -- The body still collides normally; this is steering assistance, not noclip.
+    if lowHit then
+        local leftDirection = (direction - right * 0.82).Unit
+        local rightDirection = (direction + right * 0.82).Unit
+        local leftProbe = workspace:Raycast(origin, leftDirection * 3.0, params)
+        local rightProbe = workspace:Raycast(origin, rightDirection * 3.0, params)
+        local function clearance(result)
+            if not blocking(result) then return 3.0 end
+            return result.Distance
+        end
+        local leftClearance = clearance(leftProbe)
+        local rightClearance = clearance(rightProbe)
+        if math.max(leftClearance, rightClearance) > lowHit.Distance + 0.35 then
+            direction = leftClearance >= rightClearance and leftDirection or rightDirection
+            speedScale = 0.72
+        else
+            speedScale = 0.16
+            crouch = true
+        end
+    end
+
+    return direction, crouch, narrow, speedScale
 end
 
 function EuphoriaRagdoll:_enforceMovementLock()
@@ -1594,6 +3233,522 @@ function EuphoriaRagdoll:_restoreEnginePoseWriters()
     end
 end
 
+function EuphoriaRagdoll:_beginProceduralGetUp(now, lookDot, fromKneeling)
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return end
+    self:_clearImpactBrace()
+    if fromKneeling then
+        self._getUpStyle = "kneeling"
+        self._getUpPhase = "kneel"
+    else
+        self._getUpStyle = lookDot > 0.28 and "back" or "front"
+        self._getUpPhase = self._getUpStyle == "back" and "roll" or "brace"
+    end
+    self._getUpPhaseStarted = now
+    self._getUpPushCount = 0
+    self._groundedSince = nil
+    self._getUpStartY = torso.Position.Y
+    self._getUpGroundY = nil
+    local groundParams = self._groundRaycastParams
+    if groundParams then
+        local groundResult = workspace:Raycast(
+            torso.Position + Vector3.yAxis * 3,
+            -Vector3.yAxis * 9,
+            groundParams
+        )
+        if groundResult then self._getUpGroundY = groundResult.Position.Y end
+    end
+    if self._getUpGroundY == nil then
+        local support = self._supportPosition or self._handSupportPosition or self._footSupportPosition
+        self._getUpGroundY = support and support.Y or (torso.Position.Y - 1)
+    end
+    self._getUpTargetY = self._getUpGroundY + math.max(2.72, torso.Size.Y * 0.5 + 1.72)
+
+    local facing = self._uprightTarget and self._uprightTarget.LookVector
+        or (self.playerRoot and self.playerRoot.CFrame.LookVector)
+        or Vector3.new(0, 0, -1)
+    facing = Vector3.new(facing.X, 0, facing.Z)
+    if facing.Magnitude < 0.05 then facing = Vector3.new(0, 0, -1) end
+    facing = facing.Unit
+    self._getUpProneTarget = fromKneeling
+        and (self._uprightTarget or makeOrientationFromLook(facing))
+        or CFrame.lookAt(Vector3.zero, -Vector3.yAxis, facing)
+    self._getUpSideTarget = (self._uprightTarget or CFrame.identity)
+        :Lerp(self._getUpProneTarget, fromKneeling and 0 or 0.56)
+    self._balanceStaggerUntil = math.min(self._balanceStaggerUntil or now, now + 0.08)
+end
+
+function EuphoriaRagdoll:_updateGetUpSequence(now)
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return nil end
+
+    local upDot = torso.CFrame.UpVector:Dot(Vector3.yAxis)
+    local lookDot = torso.CFrame.LookVector:Dot(Vector3.yAxis)
+    local velocity = torso.AssemblyLinearVelocity
+    local speed = velocity.Magnitude
+
+    if not self._getUpPhase then
+        local fallen = upDot < 0.58 and self._bodyGrounded and not self._inWater
+        local sideDot = math.abs(torso.CFrame.RightVector:Dot(Vector3.yAxis))
+        local sideLying = fallen and math.abs(lookDot) < 0.42 and sideDot > 0.48
+        local support = self._footSupportPosition or self._supportPosition
+        local supportHeight = support and (torso.Position.Y - support.Y) or math.huge
+        local kneeling = self._feetGrounded and self._bodyGrounded and not self._inWater
+            and upDot > 0.56 and supportHeight > 0.7 and supportHeight < 2.45
+            and not self._obstacleCrouch
+        local ready = (fallen or kneeling) and speed < 13
+            and now >= (self._getUpCooldownUntil or 0)
+            and now >= (self._balanceStaggerUntil or 0)
+            and now - (self._lastPlayerHitAt or 0) > 0.72
+        if ready then
+            self._groundedSince = self._groundedSince or now
+            local settleTime = kneeling and 0.24 or 0.38
+            if now - self._groundedSince >= settleTime then
+                self:_beginProceduralGetUp(now, lookDot, kneeling)
+                if sideLying and not kneeling then
+                    self._getUpStyle = "side"
+                    self._getUpPhase = "roll"
+                end
+            end
+        else
+            self._groundedSince = nil
+        end
+        return nil
+    end
+
+    -- An impact or renewed fall interrupts the sequence; it must never try to
+    -- stand while airborne or while another player is actively knocking it down.
+    if self._inWater or not self._bodyGrounded then
+        self._getUpPhase = nil
+        self._getUpCooldownUntil = now + 0.32
+        return nil
+    end
+    if now - (self._lastPlayerHitAt or 0) < 0.22 then
+        self._getUpPhase = nil
+        self._getUpCooldownUntil = now + 0.38
+        return nil
+    end
+
+    local elapsed = now - (self._getUpPhaseStarted or now)
+    if self._getUpPhase == "roll" and elapsed >= 0.86 then
+        self._getUpPhase = "brace"
+        self._getUpPhaseStarted = now
+    elseif self._getUpPhase == "brace" then
+        if self._handGrounded and elapsed >= 0.48 then
+            self._getUpPhase = "push"
+            self._getUpPhaseStarted = now
+            self._getUpPushCount = (self._getUpPushCount or 0) + 1
+        elseif elapsed >= 1.65 then
+            -- If the R6 arm distal ends cannot find a surface, keep trying a
+            -- compact roll instead of pretending an airborne push succeeded.
+            self._getUpPhase = "roll"
+            self._getUpPhaseStarted = now
+        end
+    elseif self._getUpPhase == "push" then
+        local torsoRaised = (self._getUpGroundY ~= nil)
+            and torso.Position.Y >= self._getUpGroundY + 1.18
+        if elapsed >= 1.25 and torsoRaised and upDot > 0.20 then
+            self._getUpPhase = "kneel"
+            self._getUpPhaseStarted = now
+        elseif elapsed >= 2.15 and (self._getUpPushCount or 0) < 3 then
+            -- A supine R6 body often needs more than one arm press. Reset to
+            -- the brace stage and make a second/third deliberate push attempt.
+            self._getUpPhase = "brace"
+            self._getUpPhaseStarted = now
+            self._getUpPushCount = (self._getUpPushCount or 0) + 1
+        elseif elapsed >= 7.5 and upDot > 0.34 and self._feetGrounded then
+            self._getUpPhase = "kneel"
+            self._getUpPhaseStarted = now
+        end
+    elseif self._getUpPhase == "kneel" then
+        local kneelDuration = self._getUpStyle == "kneeling" and 0.72 or 0.92
+        local groundY = self._getUpGroundY or (torso.Position.Y - 1)
+        local torsoRaised = torso.Position.Y >= groundY + 2.10
+        if (elapsed >= kneelDuration and upDot > 0.46 and torsoRaised)
+            or elapsed >= (self._getUpStyle == "kneeling" and 1.20 or 1.85) then
+            self._getUpPhase = "stand"
+            self._getUpPhaseStarted = now
+        end
+    elseif self._getUpPhase == "stand" then
+        local legInjury = math.max(self:_getInjurySeverity("RightLeg", now),
+            self:_getInjurySeverity("LeftLeg", now))
+        local minimumStandTime = (self._getUpStyle == "kneeling" and 0.82 or 0.32)
+            + legInjury * 0.95
+        if upDot > 0.80 and self._feetGrounded and elapsed >= minimumStandTime then
+            self._getUpPhase = nil
+            self._getUpCooldownUntil = now + 0.9
+            self._groundedSince = nil
+            self._getUpProneTarget = nil
+            self._getUpSideTarget = nil
+            self._getUpStyle = "front"
+            self._getUpPushCount = 0
+            return "finished"
+        elseif elapsed >= 3.4 then
+            self._getUpPhase = self._getUpStyle == "kneeling" and "kneel" or "push"
+            self._getUpPhaseStarted = now
+        end
+    end
+    return self._getUpPhase
+end
+
+function EuphoriaRagdoll:_findNearbyThreat(now)
+    if now - (self._lastThreatScan or 0) < 0.12 then return self._nearbyThreat end
+    self._lastThreatScan = now
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return nil end
+
+    local best, bestDistance = nil, 7.0
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LOCAL_PLAYER and player.Character then
+            local root = player.Character:FindFirstChild("HumanoidRootPart")
+            local humanoid = player.Character:FindFirstChildOfClass("Humanoid")
+            if root and humanoid and humanoid.Health > 0 then
+                local delta = torso.Position - root.Position
+                local distance = delta.Magnitude
+                if distance < bestDistance and distance > 0.05 then
+                    local towardUs = delta.Unit
+                    local relativeVelocity = root.AssemblyLinearVelocity - torso.AssemblyLinearVelocity
+                    local closingSpeed = relativeVelocity:Dot(towardUs)
+                    if closingSpeed > 0.7 or distance < 3.5 then
+                        bestDistance = distance
+                        local side = (root.Position - torso.Position):Dot(torso.CFrame.RightVector)
+                        best = {player = player, side = side, distance = distance, closing = closingSpeed}
+                    end
+                end
+            end
+        end
+    end
+    self._nearbyThreat = best
+    return best
+end
+
+function EuphoriaRagdoll:_updateProceduralPose(dt)
+    local torso = self.parts and self.parts.Torso
+    if not (torso and torso.Parent) then return end
+    local now = os.clock()
+
+    local rawDirection, rawMagnitude = self:_readMovementInput()
+    local direction, crouch, narrow, speedScale = self:_adaptMovementForObstacles(rawDirection)
+    self._moveDirection = direction
+    self._moveMagnitude = rawMagnitude * speedScale
+    self._obstacleCrouch = crouch
+    self._obstacleNarrow = narrow
+    self._isProceduralWalking = false
+
+    local phase = self:_updateGetUpSequence(now)
+
+    if self._inWater then
+        self._isProceduralWalking = false
+        self._swimClock = (self._swimClock or 0) + (dt or 0)
+        local t = self._swimClock * 4.6
+        local left = math.sin(t)
+        local right = math.sin(t + math.pi)
+        if self._swimGripActive then
+            -- Both arms reach to the shore; grip constraints pull the forearms
+            -- onto the part while the legs kick and the torso climbs over the lip.
+            self:_applyMusclePose({
+                Root = CFrame.Angles(math.rad(-12), 0, 0),
+                RightShoulder = CFrame.Angles(math.rad(104 + 9 * right), 0, math.rad(-10)),
+                LeftShoulder = CFrame.Angles(math.rad(104 + 9 * left), 0, math.rad(10)),
+                RightHip = CFrame.Angles(math.rad(-30 + 16 * left), 0, 0),
+                LeftHip = CFrame.Angles(math.rad(-30 + 16 * right), 0, 0),
+            }, 1.65, 1.15)
+        else
+            -- Alternating crawl: one arm pulls while the other recovers; legs
+            -- counter-kick. The torso is kept face-down by the swim orientation.
+            self:_applyMusclePose({
+                Root = CFrame.Angles(math.rad(3), 0, 0),
+                RightShoulder = CFrame.Angles(math.rad(72 + 37 * right), 0, math.rad(-9)),
+                LeftShoulder = CFrame.Angles(math.rad(72 + 37 * left), 0, math.rad(9)),
+                RightHip = CFrame.Angles(math.rad(-17 + 22 * left), 0, 0),
+                LeftHip = CFrame.Angles(math.rad(-17 + 22 * right), 0, 0),
+            }, 1.4, 1.12)
+        end
+        return
+    elseif self._swimClimbing then
+        self._isProceduralWalking = false
+        self._swimClock = (self._swimClock or 0) + (dt or 0)
+        local kick = math.sin(self._swimClock * 7)
+        self:_applyMusclePose({
+            Root = CFrame.Angles(math.rad(-18), 0, 0),
+            RightShoulder = CFrame.Angles(math.rad(112), 0, math.rad(-7)),
+            LeftShoulder = CFrame.Angles(math.rad(112), 0, math.rad(7)),
+            RightHip = CFrame.Angles(math.rad(-36 + 13 * kick), 0, 0),
+            LeftHip = CFrame.Angles(math.rad(-36 - 13 * kick), 0, 0),
+        }, 1.75, 1.2)
+        return
+    end
+
+    local impactGuard = self._impactGuard
+    if impactGuard then
+        if now >= (impactGuard.expires or 0) then
+            self._impactGuard = nil
+        else
+            self._isProceduralWalking = false
+            local fade = math.clamp((impactGuard.expires - now) / 0.30, 0, 1)
+            local zone = impactGuard.zone
+            local guardArm = impactGuard.arm
+            local strength = 1 + (impactGuard.severity or 0.3) * 0.35
+            local neutralRight = CFrame.Angles(math.rad(12), 0, math.rad(-5))
+            local neutralLeft = CFrame.Angles(math.rad(12), 0, math.rad(5))
+            local offsets
+
+            if zone == "Head" then
+                -- Both upper arms rise around the head; the neck and torso tuck
+                -- slightly. R6 has no elbows/hands, so the arm blocks as a unit.
+                offsets = {
+                    Root = CFrame.Angles(math.rad(-7), 0, 0),
+                    Neck = CFrame.Angles(math.rad(-20), 0, 0),
+                    RightShoulder = CFrame.Angles(math.rad(122), 0, math.rad(-27)),
+                    LeftShoulder = CFrame.Angles(math.rad(122), 0, math.rad(27)),
+                    RightHip = CFrame.Angles(math.rad(-9), 0, 0),
+                    LeftHip = CFrame.Angles(math.rad(-9), 0, 0),
+                }
+            elseif zone == "Chest" or zone == "Abdomen" or zone == "Torso" then
+                -- One uninjured arm crosses toward the actual side/height struck.
+                local reach = zone == "Chest" and 106 or (zone == "Abdomen" and 82 or 94)
+                local inward = impactGuard.side == "Left" and -1 or 1
+                if guardArm == "Right" then
+                    offsets = {
+                        Root = CFrame.Angles(math.rad(zone == "Abdomen" and 8 or -5), 0,
+                            math.rad(-inward * 4)),
+                        Neck = CFrame.Angles(math.rad(-8), 0, 0),
+                        RightShoulder = CFrame.Angles(math.rad(reach), 0, math.rad(-48 * inward)),
+                        LeftShoulder = neutralLeft,
+                        RightHip = CFrame.Angles(math.rad(-10), 0, 0),
+                        LeftHip = CFrame.Angles(math.rad(-10), 0, 0),
+                    }
+                else
+                    offsets = {
+                        Root = CFrame.Angles(math.rad(zone == "Abdomen" and 8 or -5), 0,
+                            math.rad(-inward * 4)),
+                        Neck = CFrame.Angles(math.rad(-8), 0, 0),
+                        RightShoulder = neutralRight,
+                        LeftShoulder = CFrame.Angles(math.rad(reach), 0, math.rad(48 * inward)),
+                        RightHip = CFrame.Angles(math.rad(-10), 0, 0),
+                        LeftHip = CFrame.Angles(math.rad(-10), 0, 0),
+                    }
+                end
+            elseif zone == "RightArm" or zone == "LeftArm" then
+                -- The unstruck arm moves across to cradle the struck upper arm;
+                -- the injured arm stays tucked close to the ribs.
+                if zone == "RightArm" then
+                    offsets = {
+                        Root = CFrame.Angles(math.rad(-5), 0, math.rad(-5)),
+                        RightShoulder = CFrame.Angles(math.rad(18), 0, math.rad(-8)),
+                        LeftShoulder = CFrame.Angles(math.rad(100), 0, math.rad(52)),
+                        RightHip = CFrame.Angles(math.rad(-8), 0, 0),
+                        LeftHip = CFrame.Angles(math.rad(-8), 0, 0),
+                    }
+                else
+                    offsets = {
+                        Root = CFrame.Angles(math.rad(-5), 0, math.rad(5)),
+                        RightShoulder = CFrame.Angles(math.rad(100), 0, math.rad(-52)),
+                        LeftShoulder = CFrame.Angles(math.rad(18), 0, math.rad(8)),
+                        RightHip = CFrame.Angles(math.rad(-8), 0, 0),
+                        LeftHip = CFrame.Angles(math.rad(-8), 0, 0),
+                    }
+                end
+            else
+                -- A leg strike triggers a protective balance response: the
+                -- opposite arm reaches toward the affected thigh while the
+                -- struck hip flexes to unload that leg.
+                if zone == "RightLeg" then
+                    offsets = {
+                        Root = CFrame.Angles(math.rad(12), 0, math.rad(-5)),
+                        RightShoulder = CFrame.Angles(math.rad(-18), 0, math.rad(-20)),
+                        LeftShoulder = CFrame.Angles(math.rad(72), 0, math.rad(38)),
+                        RightHip = CFrame.Angles(math.rad(-34), 0, 0),
+                        LeftHip = CFrame.Angles(math.rad(-8), 0, 0),
+                    }
+                else
+                    offsets = {
+                        Root = CFrame.Angles(math.rad(12), 0, math.rad(5)),
+                        RightShoulder = CFrame.Angles(math.rad(72), 0, math.rad(-38)),
+                        LeftShoulder = CFrame.Angles(math.rad(-18), 0, math.rad(20)),
+                        RightHip = CFrame.Angles(math.rad(-8), 0, 0),
+                        LeftHip = CFrame.Angles(math.rad(-34), 0, 0),
+                    }
+                end
+            end
+
+            -- Keep the guard smooth on exit instead of snapping back to gait.
+            if fade < 1 then
+                local fadePose = {}
+                for key, value in pairs(offsets) do
+                    fadePose[key] = CFrame.identity:Lerp(value, fade)
+                end
+                offsets = fadePose
+            end
+            self:_applyMusclePose(offsets, 1.35 * strength, 1.08)
+            return
+        end
+    end
+
+    local threat = self:_findNearbyThreat(now)
+    if threat and phase then
+        self._getUpPhase = nil
+        self._getUpCooldownUntil = now + 0.55
+        phase = nil
+    end
+    local guardActive = now < (self._guardUntil or 0) or threat ~= nil
+    if guardActive then
+        self._isProceduralWalking = false
+        local side = self._guardSide or 0
+        if threat then side = threat.side < -0.25 and -1 or (threat.side > 0.25 and 1 or side) end
+        local leftZ = side <= 0 and 64 or 38
+        local rightZ = side >= 0 and -64 or -38
+        self:_applyMusclePose({
+            RightShoulder = CFrame.Angles(math.rad(82), 0, math.rad(rightZ)),
+            LeftShoulder = CFrame.Angles(math.rad(82), 0, math.rad(leftZ)),
+            RightHip = CFrame.Angles(math.rad(-8), 0, 0),
+            LeftHip = CFrame.Angles(math.rad(-8), 0, 0),
+        }, 1.5, 1.12)
+        return
+    end
+
+    local impactBrace = self._impactBrace
+    if impactBrace and now < (impactBrace.expires or 0)
+        and not self._inWater and not self._impactGuard then
+        self._isProceduralWalking = false
+        local holdingRight = impactBrace.side == "Right"
+        local rightArmAngle = holdingRight and 104 or 42
+        local leftArmAngle = holdingRight and 42 or 104
+        local lean = 0
+        if impactBrace.target and impactBrace.target.Parent then
+            local toward = impactBrace.target.Position - torso.Position
+            lean = math.clamp(toward:Dot(torso.CFrame.RightVector) * 8, -9, 9)
+        end
+        self:_applyMusclePose({
+            Root = CFrame.Angles(math.rad(8), 0, math.rad(lean)),
+            RightShoulder = CFrame.Angles(math.rad(rightArmAngle), 0, math.rad(holdingRight and -12 or -4)),
+            LeftShoulder = CFrame.Angles(math.rad(leftArmAngle), 0, math.rad(holdingRight and 4 or 12)),
+            RightHip = CFrame.Angles(math.rad(-15), 0, 0),
+            LeftHip = CFrame.Angles(math.rad(-15), 0, 0),
+        }, 1.62, 1.08)
+        return
+    end
+
+    local upDot = torso.CFrame.UpVector:Dot(Vector3.yAxis)
+    if not self._bodyGrounded and upDot < 0.72 and torso.AssemblyLinearVelocity.Y < -3 then
+        self._isProceduralWalking = false
+        -- Prepare the arms as a pair of forward braces before impact.
+        self:_applyMusclePose({
+            RightShoulder = CFrame.Angles(math.rad(92), 0, math.rad(-8)),
+            LeftShoulder = CFrame.Angles(math.rad(92), 0, math.rad(8)),
+            RightHip = CFrame.Angles(math.rad(-20), 0, 0),
+            LeftHip = CFrame.Angles(math.rad(-20), 0, 0),
+        }, 1.45, 1.08)
+        return
+    end
+
+    if phase == "roll" then
+        local rollSign = (torso.CFrame.RightVector:Dot(Vector3.xAxis) >= 0) and 1 or -1
+        self:_applyMusclePose({
+            Root = CFrame.Angles(math.rad(12), 0, math.rad(48 * rollSign)),
+            RightShoulder = CFrame.Angles(math.rad(92), 0, math.rad(-14)),
+            LeftShoulder = CFrame.Angles(math.rad(58), 0, math.rad(22)),
+            RightHip = CFrame.Angles(math.rad(-34), 0, math.rad(-12 * rollSign)),
+            LeftHip = CFrame.Angles(math.rad(-22), 0, math.rad(12 * rollSign)),
+        }, 1.45, 1.0)
+    elseif phase == "brace" then
+        -- Hands/forearms are brought under the shoulders rather than waved out
+        -- to the sides; hip flexion draws the legs underneath the pelvis.
+        self:_applyMusclePose({
+            Root = CFrame.Angles(math.rad(-5), 0, 0),
+            RightShoulder = CFrame.Angles(math.rad(98), 0, math.rad(-5)),
+            LeftShoulder = CFrame.Angles(math.rad(98), 0, math.rad(5)),
+            RightHip = CFrame.Angles(math.rad(-42), 0, math.rad(-3)),
+            LeftHip = CFrame.Angles(math.rad(-42), 0, math.rad(3)),
+        }, 2.35, 1.35)
+    elseif phase == "push" then
+        local elapsed = now - self._getUpPhaseStarted
+        local alpha = math.clamp(elapsed / 1.75, 0, 1)
+        -- Two deliberate arm presses instead of one large impulse. The torso
+        -- rises only if the R6 arm segments are actually braced against ground.
+        local press = 0.5 - 0.5 * math.cos(elapsed * 5.2)
+        local armAngle = 94 - 28 * press - 12 * alpha
+        local hipAngle = -48 + 28 * alpha
+        local rootLean = -8 - 7 * press
+        self:_applyMusclePose({
+            Root = CFrame.Angles(math.rad(rootLean), 0, 0),
+            RightShoulder = CFrame.Angles(math.rad(armAngle), 0, math.rad(-4)),
+            LeftShoulder = CFrame.Angles(math.rad(armAngle), 0, math.rad(4)),
+            RightHip = CFrame.Angles(math.rad(hipAngle), 0, math.rad(-2)),
+            LeftHip = CFrame.Angles(math.rad(hipAngle), 0, math.rad(2)),
+        }, 2.85, 1.55)
+    elseif phase == "kneel" then
+        local duration = self._getUpStyle == "kneeling" and 0.52 or 1.15
+        local alpha = math.clamp((now - self._getUpPhaseStarted) / duration, 0, 1)
+        local armAngle
+        local hipAngle
+        local rootLean
+        if self._getUpStyle == "kneeling" then
+            armAngle = 26 * (1 - alpha)
+            hipAngle = -38 + 25 * alpha
+            rootLean = 13 * (1 - alpha)
+        else
+            armAngle = 18 * (1 - alpha)
+            hipAngle = -18 * (1 - alpha) - 12
+            rootLean = -5 * (1 - alpha)
+        end
+        self:_applyMusclePose({
+            Root = CFrame.Angles(math.rad(rootLean), 0, 0),
+            RightShoulder = CFrame.Angles(math.rad(armAngle), 0, math.rad(-3)),
+            LeftShoulder = CFrame.Angles(math.rad(armAngle), 0, math.rad(3)),
+            RightHip = CFrame.Angles(math.rad(hipAngle), 0, 0),
+            LeftHip = CFrame.Angles(math.rad(hipAngle), 0, 0),
+        }, 2.25, 1.3)
+    elseif phase == "stand" then
+        local alpha = math.clamp((now - self._getUpPhaseStarted) / 0.95, 0, 1)
+        local fromKneeling = self._getUpStyle == "kneeling"
+        local armAngle = (fromKneeling and 24 or 10) * (1 - alpha)
+        local hipAngle = fromKneeling and (-24 + 20 * alpha) or (-4 * (1 - alpha))
+        local rootLean = fromKneeling and (14 * (1 - alpha)) or (-3 * (1 - alpha))
+        self:_applyMusclePose({
+            Root = CFrame.Angles(math.rad(rootLean), 0, 0),
+            RightShoulder = CFrame.Angles(math.rad(armAngle), 0, math.rad(-2)),
+            LeftShoulder = CFrame.Angles(math.rad(armAngle), 0, math.rad(2)),
+            RightHip = CFrame.Angles(math.rad(hipAngle), 0, 0),
+            LeftHip = CFrame.Angles(math.rad(hipAngle), 0, 0),
+        }, fromKneeling and 2.1 or 1.8, 1.3)
+    elseif (self._feetGrounded or self._bodyGrounded) and upDot > 0.48
+        and self._moveMagnitude > 0.04 and now >= (self._balanceStaggerUntil or 0) then
+        -- R6 procedural gait: alternating hip swing, counter-swinging shoulders,
+        -- slight forward trunk pitch and planted-foot impulses through collisions.
+        self._isProceduralWalking = true
+        local gaitRate = 3.6 + 3.8 * self._moveMagnitude
+        self._gaitClock = (self._gaitClock or 0) + (dt or 0) * gaitRate
+        local stride = math.sin(self._gaitClock) * 21 * self._moveMagnitude
+        local armSwing = math.sin(self._gaitClock + math.pi) * 13 * self._moveMagnitude
+        local rightLegInjury = self:_getInjurySeverity("RightLeg", now)
+        local leftLegInjury = self:_getInjurySeverity("LeftLeg", now)
+        local rightArmInjury = self:_getInjurySeverity("RightArm", now)
+        local leftArmInjury = self:_getInjurySeverity("LeftArm", now)
+        local crouch = self._obstacleCrouch and 1 or 0
+        local narrow = self._obstacleNarrow and 1 or 0
+        local hipBase = 24 * crouch
+        local shoulderBase = 25 * crouch + 18 * narrow
+        local rootPitch = -5.5 * self._moveMagnitude + 15 * crouch
+        local limpBias = (rightLegInjury - leftLegInjury) * 5.5
+        local rootRoll = math.sin(self._gaitClock) * 1.1 * self._moveMagnitude + limpBias
+        local rightShoulder = shoulderBase + armSwing * (1 - narrow) * (1 - rightArmInjury * 0.7)
+        local leftShoulder = shoulderBase - armSwing * (1 - narrow) * (1 - leftArmInjury * 0.7)
+        local rightStride = stride * (1 - rightLegInjury * 0.78)
+        local leftStride = stride * (1 - leftLegInjury * 0.78)
+        self:_applyMusclePose({
+            Root = CFrame.Angles(math.rad(rootPitch), 0, math.rad(rootRoll)),
+            RightShoulder = CFrame.Angles(math.rad(rightShoulder), 0, math.rad(-5 - 8 * narrow)),
+            LeftShoulder = CFrame.Angles(math.rad(leftShoulder), 0, math.rad(5 + 8 * narrow)),
+            RightHip = CFrame.Angles(math.rad(hipBase + rightStride), 0, 0),
+            LeftHip = CFrame.Angles(math.rad(hipBase - leftStride), 0, 0),
+        }, 1.45, 1.12)
+    else
+        self._isProceduralWalking = false
+        self:_resetMusclePose()
+    end
+end
+
 function EuphoriaRagdoll:_startRuntimeUpdates()
     disconnectAll(self.connections)
 
@@ -1618,18 +3773,25 @@ function EuphoriaRagdoll:_startRuntimeUpdates()
         -- movement. This is repeated because some games rewrite movement values.
         self:_enforceMovementLock()
 
+        -- Detect ground contact, hard landings and Terrain water. The upright
+        -- controller yields during a fall/impact and re-engages after contact.
+        self:_sampleEnvironment(false)
+        self:_updateInjuryState(os.clock())
+        self:_updateImpactBrace(os.clock())
+        self:_updateWaterAssist(dt)
+        self:_updateProceduralPose(dt)
+        self:_updateLocomotionAssist()
+
         -- Copy the real R6 physical joint pose to the existing FakeRig. Do not
-        -- pause AlignPosition/AlignOrientation from ReanimateAlignEngine and do
-        -- not release FakeRootWeld: attached map parts must continue following.
+        -- pause ReanimateAlignEngine target Aligns or release FakeRootWeld.
         self:_syncFakeRigPose()
+        self:_updateBalanceAssist()
 
-        if self.balanceAlign and self.balanceAlign.Parent then
-            self:_updateBalanceAssist()
-        end
-
-        -- Controlled angular damping, adapted from the old script's per-assembly
-        -- damping. It limits runaway spin without anchoring or forcing upright.
-        local frictionScale = math.clamp((self.config.JointFriction or 0) / 18, 0, 3)
+        -- Only mild spin damping remains. High angular/linear speed is retained
+        -- so a kick, collision or fall can genuinely throw the body and let it land.
+        local frictionScale = math.clamp((self.config.JointFriction or 0) / 26, 0, 2)
+        local groundDamping = self._bodyGrounded and 0.45 or 0.10
+        if self._inWater then groundDamping = 0.25 end
         local processed = {}
         for _, part in ipairs(self._bodyParts or {}) do
             if part and part.Parent and not part.Anchored then
@@ -1638,7 +3800,7 @@ function EuphoriaRagdoll:_startRuntimeUpdates()
                     processed[assembly] = true
                     local mass = math.max(assembly.AssemblyMass, 0.1)
                     local angular = assembly.AssemblyAngularVelocity
-                    local angularLimit = 8
+                    local angularLimit = 22
                     if angular.Magnitude > angularLimit then
                         assembly.AssemblyAngularVelocity = angular.Unit * angularLimit
                         angular = assembly.AssemblyAngularVelocity
@@ -1646,12 +3808,12 @@ function EuphoriaRagdoll:_startRuntimeUpdates()
                     if angular.Magnitude > 0.05 and frictionScale > 0 then
                         pcall(function()
                             assembly:ApplyAngularImpulse(-angular * mass
-                                * math.clamp(dt * 2.2 * frictionScale, 0, 0.16))
+                                * math.clamp(dt * 0.7 * frictionScale * groundDamping, 0, 0.055))
                         end)
                     end
                     local linear = assembly.AssemblyLinearVelocity
-                    if linear.Magnitude > 34 then
-                        assembly.AssemblyLinearVelocity = linear.Unit * 34
+                    if linear.Magnitude > 95 then
+                        assembly.AssemblyLinearVelocity = linear.Unit * 95
                     end
                 end
             end
@@ -1711,6 +3873,7 @@ function EuphoriaRagdoll:Ragdoll()
     -- Snapshot the live R6 source body before changing any Motor6D or physics.
     self:_snapshotParts()
     self:_snapshotMotors()
+    self.muscleTargets = {}
     self:_snapshotAttachedTargets()
     self:_snapshotFakeRigVisuals()
     self:_applySourceCharacterVisibility()
@@ -1841,17 +4004,66 @@ function EuphoriaRagdoll:Ragdoll()
     -- behind or fall through the map.
     self._uprightTarget = makeOrientationFromLook(self.playerRoot.CFrame.LookVector)
     self:_createBalanceAssist()
+    self:_createLocomotionAssist()
 
     self.ragdollStartedAt = os.clock()
+    self._getUpPhase = nil
+    self._getUpStyle = "front"
+    self._getUpPhaseStarted = 0
+    self._getUpCooldownUntil = 0
+    self._getUpProneTarget = nil
+    self._getUpSideTarget = nil
+    self._getUpStartY = nil
+    self._getUpGroundY = nil
+    self._getUpTargetY = nil
+    self._getUpTorsoCollisionSnapshot = nil
+    self._moveDirection = Vector3.zero
+    self._moveMagnitude = 0
+    self._isProceduralWalking = false
+    self._gaitClock = 0
+    self._obstacleCrouch = false
+    self._obstacleNarrow = false
+    self._handGrounded = false
+    self._handSupportPosition = nil
+    self._footSupportPosition = nil
+    self._groundedSince = nil
+    self._guardUntil = 0
+    self._guardSide = 0
+    self._impactGuard = nil
+    self._lastImpactZone = nil
+    self._lastImpactZoneAt = 0
+    self._injuries = {}
+    self._impactBrace = nil
+    self._impactBraceUntil = 0
+    self._lastInjuryKey = nil
+    self._lastInjurySeverity = 0
+    self._lastInjuryAt = 0
+    self._limpSide = nil
+    self._swimTarget = nil
+    self._swimTargetAt = 0
+    self._swimClock = 0
+    self._swimClimbing = false
+    self._swimGripActive = false
+    self._swimGripObjects = {}
+    self._swimGripTarget = nil
     self.recoverAt = self.config.AutoRecover
         and (self.ragdollStartedAt + self.config.AutoRecoverDelay) or nil
     self.state = "RAGDOLL"
+    self:_createWaterAssist()
+    self:_sampleEnvironment(true)
+    self._wasGrounded = self._bodyGrounded
+    if self._bodyGrounded then
+        self._airborneSince = nil
+    else
+        self._airborneSince = os.clock()
+    end
+    self:_updateBalanceAssist()
     self:_connectImpactDetection()
     self:_startRuntimeUpdates()
     self.StateChanged:Fire("RAGDOLL")
     self:_updateUI()
     return true, "Ragdoll enabled on real R6 body (" .. tostring(created)
-        .. " soft pivot joints); movement locked; " .. tostring(activeAlignCount)
+        .. " articulated joints); procedural input locomotion; " .. tostring(activeAlignCount)
         .. " FakeRig target Align constraints kept active."
 end
 
@@ -1863,6 +4075,7 @@ function EuphoriaRagdoll:Recover(reason)
     self.state = "RECOVERING"
     self.recoverAt = nil
     self:_stopRuntimeUpdates()
+    pcall(function() self:_setGetUpTorsoCollisionSuppressed(false) end)
 
     -- Disable the soft pivot constraints before returning ownership to Motor6D.
     for _, constraint in ipairs(self.constraints or {}) do
@@ -1925,6 +4138,62 @@ function EuphoriaRagdoll:Recover(reason)
     self._reflexActiveUntil = 0
     self._reflexStrengthNow = 0
     self._lastReflexAlpha = nil
+    self._balanceStaggerUntil = 0
+    self._bodyGrounded = false
+    self._feetGrounded = false
+    self._handGrounded = false
+    self._handSupportPosition = nil
+    self._footSupportPosition = nil
+    self._wasGrounded = false
+    self._airborneSince = nil
+    self._inWater = false
+    self._lastEnvironmentSample = 0
+    self._groundHit = nil
+    self._supportPosition = nil
+    self._groundRaycastParams = nil
+    self._waterRaycastParams = nil
+    self._lastPlayerHitAt = 0
+    self._lastPlayerHitBy = nil
+    self._guardUntil = 0
+    self._guardSide = 0
+    self._impactGuard = nil
+    self._lastImpactZone = nil
+    self._lastImpactZoneAt = 0
+    self._injuries = {}
+    self._impactBrace = nil
+    self._impactBraceUntil = 0
+    self._lastInjuryKey = nil
+    self._lastInjurySeverity = 0
+    self._lastInjuryAt = 0
+    self._limpSide = nil
+    self._nearbyThreat = nil
+    self._groundedSince = nil
+    self._getUpPhase = nil
+    self._getUpStyle = "front"
+    self._getUpPhaseStarted = 0
+    self._getUpCooldownUntil = 0
+    self._getUpProneTarget = nil
+    self._getUpSideTarget = nil
+    self._getUpStartY = nil
+    self._getUpGroundY = nil
+    self._getUpTargetY = nil
+    self._getUpTorsoCollisionSnapshot = nil
+    self._moveDirection = Vector3.zero
+    self._moveMagnitude = 0
+    self._isProceduralWalking = false
+    self._gaitClock = 0
+    self._obstacleCrouch = false
+    self._obstacleNarrow = false
+    self._swimTarget = nil
+    self._swimTargetAt = 0
+    self._swimClock = 0
+    self._swimDirection = nil
+    self._swimOrientation = nil
+    self._swimClimbing = false
+    self._swimGripActive = false
+    self._swimGripObjects = {}
+    self._swimGripTarget = nil
+    self._waterForces = {}
     self.state = "READY"
     self.StateChanged:Fire("READY", reason or "manual")
     self:_updateUI()
@@ -2175,7 +4444,7 @@ end
 
 EuphoriaRagdoll.Presets = deepCopy(PRESETS)
 EuphoriaRagdoll.Defaults = deepCopy(DEFAULTS)
-EuphoriaRagdoll.Version = "2.2.7-r7-owned-cleanup"
+EuphoriaRagdoll.Version = "2.2.7-r20-r6-bodymass-drive-getup"
 
 return EuphoriaRagdoll
 end)()
@@ -2408,6 +4677,10 @@ local numericControls = {
     {"InheritVelocity", "Inherited velocity", 0, 2.5, 0.05},
     {"ImpactThreshold", "Reflex trigger speed (studs/s)", 2, 100, 1},
     {"ImpactCooldown", "Impact cooldown", 0.05, 2, 0.05},
+    {"ImpactInjuryThreshold", "Limb injury trigger speed", 4, 60, 1},
+    {"InjuryRecoveryTime", "Temporary injury recovery time", 1, 30, 0.5},
+    {"ImpactBraceThreshold", "Grab support after impact speed", 6, 70, 1},
+    {"ImpactBraceDuration", "Impact brace duration", 0.35, 5, 0.05},
     {"AutoRecoverDelay", "Auto-recover delay", 0.5, 60, 0.5},
 }
 
@@ -2787,7 +5060,7 @@ uiDisconnect = Iris:Connect(function()
             Iris.End()
 
             Iris.Tab({"Joints"})
-                Iris.Text({"Limited BallSocket pivots keep each R6 segment connected; soft AlignOrientation adds muscle-like resistance while the FakeRig preserves fixed bone lengths."})
+                Iris.Text({"R6 get-up now uses a gravity-compensated full-body lift, stronger joint drive, planted arm/leg supports, and temporary torso collision release during the rise."})
                 drawControlsFor({"JointForce", "JointMaxVelocity", "JointResponsiveness", "JointFriction"})
                 Iris.SeparatorText({"Neck protection"})
                 drawControlsFor({"NeckProtection", "NeckProtectionMultiplier"})
@@ -2815,13 +5088,22 @@ uiDisconnect = Iris:Connect(function()
                 Iris.SeparatorText({"Recovery"})
                 drawControlsFor({"AutoRecover", "AutoRecoverDelay", "Hotkeys"})
                 Iris.SeparatorText({"Physical contact / reflex trigger"})
-                drawControlsFor({"ImpactThreshold", "ImpactCooldown"})
+                drawControlsFor({"ImpactThreshold", "ImpactCooldown", "ImpactInjuryThreshold",
+                    "InjuryRecoveryTime", "ImpactBraceThreshold", "ImpactBraceDuration"})
                 Iris.Text({"Contact counter includes low-speed touches. Reflex counter includes only real body contacts above the trigger speed."})
                 Iris.SeparatorText({"Engine diagnostics"})
                 Iris.Text({"Engine ready: " .. tostring(cachedEngineReady)})
                 Iris.Text({"FakeRig motors: " .. tostring(cachedDiagnostics.motorCount or 0)
                     .. "  |  attached targets: " .. tostring(cachedDiagnostics.attachedCount or 0)})
                 Iris.Text({"Active motor overrides: " .. tostring(cachedDiagnostics.activeMotorOverrides or 0)})
+                local limpSide = euphoria._limpSide or "none"
+                local braceSide = euphoria._impactBrace and euphoria._impactBrace.side or "none"
+                Iris.Text({"Impact area: " .. tostring(euphoria._lastImpactZone or "none")
+                    .. "  |  Guard: " .. tostring(euphoria._impactGuard and euphoria._impactGuard.arm or "none")})
+                Iris.Text({"Temporary injury: " .. tostring(euphoria._lastInjuryKey or "none")
+                    .. "  |  Limp side: " .. tostring(limpSide)
+                    .. "  |  Brace hand: " .. tostring(braceSide)
+                    .. "  |  Brace active: " .. tostring(euphoria._impactBrace ~= nil)})
                 Iris.Text({"Player Mirror: " .. tostring(cachedPlayerMirrorEnabled)})
                 Iris.Text({"FakeRig: " .. tostring(cachedRigName or "missing")})
                 if euphoria.lastError then Iris.Text({"Last error: " .. tostring(euphoria.lastError)}) end
