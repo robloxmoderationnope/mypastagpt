@@ -62,17 +62,17 @@ local DEFAULT_CONFIG = {
 
     align = {
         mode = "TwoAttachment",
-        rigidityEnabled = false,
+        rigidityEnabled = true,
         reactionForceEnabled = false,
         reactionTorqueEnabled = false,
         applyAtCenterOfMass = true,
         -- Tunable starting points, not universal physical constants. For
         -- heavier assemblies increase force/torque gradually and profile them.
-        maxForce = 50000,
-        maxTorque = 50000,
-        maxVelocity = 80,
-        maxAngularVelocity = 40,
-        responsiveness = 35,
+        maxForce = 100000,
+        maxTorque = 100000,
+        maxVelocity = 120,
+        maxAngularVelocity = 90,
+        responsiveness = 100,
         allowAnchoredTargets = true,
         allowCharacterTargets = true,
         rejectFullyTransparent = true,
