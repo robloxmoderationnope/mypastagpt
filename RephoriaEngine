@@ -1,15 +1,6 @@
 --[[
     Rephoria Engine (RPE) 2.1.0
-    Single-file, client-side R6 rig, part-binding and procedural animation engine.
-
-    This is a ModuleScript. Require it from a LocalScript, then call :Start().
-    The module does not start itself on require; configure it first if needed.
-
     Supported rig contract: classic R6 only.
-    No executor APIs, hidden-property writes, or server-replication workarounds.
-    Client-created instances and constraints remain subject to Roblox ownership,
-    filtering, replication and server-side game rules.
-
     Main API:
       :Initialize(), :Start(), :Stop(), :Restart(), :Shutdown()
       :AttachPart(part, options), :AttachParts(parts, options)
@@ -23,7 +14,10 @@
     BasePart name maps unambiguously to a slot (e.g. "Right Arm" -> "RightArm").
     One binding may occupy each FakeRig slot at a time.
 ]]
-
+local _prev = rawget(_G, "RPE")
+if _prev and type(_prev.Shutdown) == "function" then
+    pcall(function() _prev:Shutdown() end)
+end
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
@@ -330,7 +324,21 @@ function Engine.new(options)
 
         _warnings = {},
     }, Engine)
-
+    self.raw = {
+    getCharacter = function() return self._character end,
+    getPlayer = function() return self.player end,
+    getRig = function() return self._rig end,
+    getFakeRoot = function() return self._fakeRootPart end,
+    getFakeTorso = function() return self._fakeTorso end,
+    getParts = function() return self._parts end,
+    getMotors = function() return self._motors end,
+    getBindings = function() return self._bindings end,
+    getLayers = function() return self._layers end,
+    JOINT_FOR_SLOT = JOINT_FOR_SLOT,
+    MOTOR_ALIASES = MOTOR_ALIASES,
+    SLOT_ORDER = SLOT_ORDER,
+    MOTOR_ORDER = MOTOR_ORDER,
+    }
     return self
 end
 
@@ -385,10 +393,6 @@ function Engine:GetConfig()
 end
 
 function Engine:Configure(path, value)
-    if self._started then
-        return fail(ERROR_CODES.INVALID_ARGUMENT, "Configure is only available while the engine is stopped")
-    end
-
     if type(path) == "table" then
         for key, nextValue in pairs(path) do
             if self.config[key] == nil then
@@ -3615,6 +3619,30 @@ function Engine:_BuildSourceMotorMap(sourceCharacter)
     return sourceMap
 end
 
+function Engine:_StartSimulationRadius()
+    local shp = sethiddenproperty
+    if type(shp) ~= "function" then
+        self:_Warn("shp dont work")
+        return false
+    end
+    if self._simulationRadiusEnabled then return true end
+    self._simulationRadiusEnabled = true
+    self._simulationRadiusGeneration = (self._simulationRadiusGeneration or 0) + 1
+    local generation = self._simulationRadiusGeneration
+
+    task.spawn(function()
+        while self._simulationRadiusEnabled
+            and generation == self._simulationRadiusGeneration
+            and not self._shutdown do
+            pcall(function()
+                shp(localPlayer, "SimulationRadius", math.huge)
+                shp(localPlayer, "MaximumSimulationRadius", math.huge)
+            end)
+            task.wait(0.3)
+        end
+    end)
+    return true
+end
 function Engine:StartPlayerMirror()
     if not self:IsReady() then
         return fail(ERROR_CODES.ENGINE_NOT_RUNNING, "Call :Start() before starting Player Mirror")
@@ -3956,7 +3984,7 @@ function Engine:Start()
     self._state = "initializing"
     self._generation += 1
     local generation = self._generation
-
+    self:_StartSimulationRadius()
     self:_EnsureScheduler()
     self:_Disconnect(self._characterConnection)
     self._characterConnection = self:_Connect(localPlayer.CharacterAdded, function(newCharacter)
@@ -4100,6 +4128,11 @@ function Engine:Shutdown()
     self._state = "shutdown"
     self:_DisconnectAll()
     self:_SetStatus("Shutdown complete")
+    self._simulationRadiusActive = false
+    self._simulationRadiusGen = (self._simulationRadiusGen or 0) + 1
+    if rawget(_G, "RPE") == self then
+    rawset(_G, "RPE", nil)
+    end
     return true
 end
 
@@ -4238,7 +4271,6 @@ function Engine:New(options)
     return Engine.new(options)
 end
 
--- Construct a single default engine instance. Use engine:New(config) when a
--- second independent controller is genuinely needed in the same LocalScript.
-local defaultEngine = Engine.new()
-return defaultEngine
+local _RPE = Engine.new()
+_G.RPE = _RPE
+return _RPE
