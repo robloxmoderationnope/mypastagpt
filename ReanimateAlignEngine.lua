@@ -1,2530 +1,4244 @@
 --[[
-    ReanimateAlignEngine
-    Refactored from the supplied FakeBodyEngine source.
+    Rephoria Engine (RPE) 2.1.0
+    Single-file, client-side R6 rig, part-binding and procedural animation engine.
 
-    Included:
-      * Hidden R6 FakeRig (HumanoidRootPart, Torso, Head, arms, legs)
-      * Canonical R6 Motor6D joints
-      * Standard R6 locomotion animations
-      * Optional final-pose mirroring from a real R6 character (R6 -> R6 only)
-      * AlignPosition + AlignOrientation attachment pipeline
-      * Tool-based target selection (no GUI)
-      * Public high-level and low-level API
-      * Respawn handling and complete cleanup
+    This is a ModuleScript. Require it from a LocalScript, then call :Start().
+    The module does not start itself on require; configure it first if needed.
 
-    Excluded:
-      * GUI, ragdoll, custom movement modes, keyframe dump/player,
-        weapon/audio/scythe systems and their input handlers.
+    Supported rig contract: classic R6 only.
+    No executor APIs, hidden-property writes, or server-replication workarounds.
+    Client-created instances and constraints remain subject to Roblox ownership,
+    filtering, replication and server-side game rules.
 
-    Note: SimulationRadius uses the executor-only sethiddenproperty API.
-    It is intentionally opt-in and is not a standard Roblox LocalScript API.
+    Main API:
+      :Initialize(), :Start(), :Stop(), :Restart(), :Shutdown()
+      :AttachPart(part, options), :AttachParts(parts, options)
+      :DetachPart(part), :DetachAllParts(), :GetAttachedParts()
+      :SetAlignMode("TwoAttachment" | "OneAttachment"), :GetAlignMode()
+      :SetMotorTransform(), :SetMotorAngles(), :OffsetMotor()
+      :CapturePose(), :SavePose(), :ApplyPose(), :BlendPose()
+      :PlayProceduralAnimation(), :StopAnimation(), :GetActiveAnimations()
 
-    AI-AGENT / SCRIPT AUTHOR GUIDE
-    -----------------------------
-    1. This module is CLIENT-ONLY and STRICTLY R6. Start() rejects R15.
-    2. Prefer colon calls: engine:Attach(...), engine:SetMotorAngles(...).
-    3. Motor keys: RootJoint, Neck, Right Shoulder, Left Shoulder,
-       Right Hip, Left Hip. Friendly aliases are also accepted:
-       Root, Torso, Head, RightShoulder, LeftShoulder, RightHip, LeftHip,
-       RightArm, LeftArm, RightLeg, LeftLeg.
-    4. To animate joints, use SetMotorTransform / SetMotorAngles / OffsetMotor.
-       These create a managed PreSimulation override and survive Animator writes.
-       Directly writing Motor6D.Transform can be overwritten by the Animator.
-    5. Use mode="add" to layer a CFrame offset over the current animation,
-       mode="override" to blend toward an exact Transform, or mode="replace"
-       to replace the base pose. weight is 0..1; duration is seconds.
-    6. C0/C1 are bind offsets. Use SetMotorC0/C1 or OffsetMotorC0/C1 only
-       when you intentionally want to change joint geometry/pivot placement.
-    7. CapturePose / SavePose and ApplyPose / LoadPose use per-motor Transform
-       snapshots. Pose library lives in memory and survives character respawns.
-    8. Player Mirror copies the source R6 character's final Motor6D pose to the
-       FakeRig. StartPlayerMirror() and StopPlayerMirror() control it explicitly.
-    9. Use GetMotor/GetPart/GetState for low-level access; .motors, .parts,
-       .states and .rig are deliberately exposed for advanced integrations.
-   10. Call Shutdown() when unloading. It disconnects loops, destroys owned
-       rig objects/tools, removes Align constraints and restores target physics.
+    AttachPart expects an R6 slot in options.slot/options.rigPart unless the
+    BasePart name maps unambiguously to a slot (e.g. "Right Arm" -> "RightArm").
+    One binding may occupy each FakeRig slot at a time.
 ]]
 
-local reanimatealignengine = (function()
-    -- Stop the previous copy, if this script is executed again.
-    local previous = rawget(_G, "ReanimateAlignEngine")
-    if previous and type(previous.Shutdown) == "function" then
-        pcall(function() previous:Shutdown() end)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+local localPlayer = Players.LocalPlayer
+assert(localPlayer, "Rephoria Engine must be required from a client LocalScript")
+
+local VERSION = "2.1.0"
+local IDENTITY = CFrame.identity
+
+local ERROR_CODES = table.freeze({
+    INVALID_PART = "INVALID_PART",
+    ALREADY_ATTACHED = "ALREADY_ATTACHED",
+    SLOT_OCCUPIED = "SLOT_OCCUPIED",
+    ENGINE_NOT_RUNNING = "ENGINE_NOT_RUNNING",
+    INVALID_RIG = "INVALID_RIG",
+    MISSING_MOTOR = "MISSING_MOTOR",
+    RESOURCE_DESTROYED = "RESOURCE_DESTROYED",
+    INVALID_ARGUMENT = "INVALID_ARGUMENT",
+    NOT_ATTACHED = "NOT_ATTACHED",
+    NOT_FOUND = "NOT_FOUND",
+    UNSUPPORTED_API = "UNSUPPORTED_API",
+})
+
+local DEFAULT_CONFIG = {
+    autoRespawn = true,
+    waitTimeout = 10,
+
+    rig = {
+        name = "RephoriaFakeRig",
+        parentToCharacter = true,
+        rootSize = Vector3.new(2, 2, 1),
+        torsoSize = Vector3.new(2, 2, 1),
+        headSize = Vector3.new(2, 1, 1),
+        limbSize = Vector3.new(1, 2, 1),
+        hiddenTransparency = 0.99,
+        invisibleTransparency = 1,
+        rootToTorsoOffset = nil,
+        limbColorFromBodyColors = true,
+        fallbackColor = Color3.fromRGB(204, 163, 132),
+    },
+
+    align = {
+        mode = "TwoAttachment",
+        rigidityEnabled = false,
+        reactionForceEnabled = false,
+        reactionTorqueEnabled = false,
+        applyAtCenterOfMass = true,
+        -- Tunable starting points, not universal physical constants. For
+        -- heavier assemblies increase force/torque gradually and profile them.
+        maxForce = 50000,
+        maxTorque = 50000,
+        maxVelocity = 80,
+        maxAngularVelocity = 40,
+        responsiveness = 35,
+        allowAnchoredTargets = true,
+        allowCharacterTargets = true,
+        rejectFullyTransparent = true,
+        targetProperties = {
+            Anchored = false,
+            Massless = true,
+            CanCollide = false,
+        },
+    },
+
+    tools = {
+        enabled = true,
+        parentToBackpack = true,
+        tooltipPrefix = "Select a part for Rephoria ",
+        names = { "LeftArm", "RightArm", "LeftLeg", "RightLeg", "Torso", "Head" },
+    },
+
+    animations = {
+        enabled = true,
+        fadeTime = 0.12,
+        idleAltChance = 0.10,
+        walkReferenceSpeed = 14.5,
+        locomotionInterval = 0.12,
+        tracks = {
+            Idle     = { id = "180435571", priority = Enum.AnimationPriority.Idle,     looped = true },
+            IdleAlt  = { id = "180435792", priority = Enum.AnimationPriority.Idle,     looped = true },
+            Walk     = { id = "180426354", priority = Enum.AnimationPriority.Movement, looped = true },
+            Jump     = { id = "125750702", priority = Enum.AnimationPriority.Action,   looped = false },
+            Fall     = { id = "180436148", priority = Enum.AnimationPriority.Movement, looped = true },
+            Climb    = { id = "180436334", priority = Enum.AnimationPriority.Movement, looped = true },
+            Swim     = { id = "180426354", priority = Enum.AnimationPriority.Movement, looped = true },
+            SwimIdle = { id = "180435571", priority = Enum.AnimationPriority.Movement, looped = true },
+            Sit      = { id = "178130996", priority = Enum.AnimationPriority.Action,   looped = true },
+        },
+    },
+
+    motorControl = {
+        enabled = true,
+        defaultMode = "override",
+        defaultWeight = 1,
+        defaultDuration = 0,
+        easingStyle = Enum.EasingStyle.Quad,
+        easingDirection = Enum.EasingDirection.Out,
+    },
+
+    mirror = {
+        enabled = false,
+        copyToolPose = true,
+        rootTranslationLimit = 0.65,
+    },
+
+    debug = {
+        printStatus = true,
+        warnOnAnimationLoadFailure = true,
+    },
+}
+
+local JOINT_FOR_SLOT = {
+    Torso = "RootJoint",
+    Head = "Neck",
+    RightArm = "Right Shoulder",
+    LeftArm = "Left Shoulder",
+    RightLeg = "Right Hip",
+    LeftLeg = "Left Hip",
+}
+
+local SLOT_ALIASES = {
+    Torso = "Torso",
+    Root = "Torso",
+    RootJoint = "Torso",
+    Head = "Head",
+    Neck = "Head",
+    RightArm = "RightArm",
+    RightShoulder = "RightArm",
+    ["Right Arm"] = "RightArm",
+    ["Right Shoulder"] = "RightArm",
+    LeftArm = "LeftArm",
+    LeftShoulder = "LeftArm",
+    ["Left Arm"] = "LeftArm",
+    ["Left Shoulder"] = "LeftArm",
+    RightLeg = "RightLeg",
+    RightHip = "RightLeg",
+    ["Right Leg"] = "RightLeg",
+    ["Right Hip"] = "RightLeg",
+    LeftLeg = "LeftLeg",
+    LeftHip = "LeftLeg",
+    ["Left Leg"] = "LeftLeg",
+    ["Left Hip"] = "LeftLeg",
+}
+
+local PART_NAME_TO_SLOT = {
+    ["Torso"] = "Torso",
+    ["Head"] = "Head",
+    ["Right Arm"] = "RightArm",
+    ["Left Arm"] = "LeftArm",
+    ["Right Leg"] = "RightLeg",
+    ["Left Leg"] = "LeftLeg",
+}
+
+local SLOT_ORDER = { "Torso", "Head", "RightArm", "LeftArm", "RightLeg", "LeftLeg" }
+local MOTOR_ORDER = { "RootJoint", "Neck", "Right Shoulder", "Left Shoulder", "Right Hip", "Left Hip" }
+
+local REQUIRED_MOTOR_PARTS = {
+    RootJoint = { "HumanoidRootPart", "Torso" },
+    Neck = { "Torso", "Head" },
+    ["Right Shoulder"] = { "Torso", "Right Arm" },
+    ["Left Shoulder"] = { "Torso", "Left Arm" },
+    ["Right Hip"] = { "Torso", "Right Leg" },
+    ["Left Hip"] = { "Torso", "Left Leg" },
+}
+
+local MOTOR_ALIASES = {
+    Root = "RootJoint", Torso = "RootJoint", RootJoint = "RootJoint",
+    Head = "Neck", Neck = "Neck",
+    RightArm = "Right Shoulder", RightShoulder = "Right Shoulder",
+    ["Right Shoulder"] = "Right Shoulder",
+    LeftArm = "Left Shoulder", LeftShoulder = "Left Shoulder",
+    ["Left Shoulder"] = "Left Shoulder",
+    RightLeg = "Right Hip", RightHip = "Right Hip", ["Right Hip"] = "Right Hip",
+    LeftLeg = "Left Hip", LeftHip = "Left Hip", ["Left Hip"] = "Left Hip",
+}
+
+local function deepCopy(value)
+    if type(value) ~= "table" then
+        return value
     end
-
-    local Players = game:GetService("Players")
-    local RunService = game:GetService("RunService")
-
-    local player = Players.LocalPlayer
-    assert(player, "ReanimateAlignEngine must run on the client")
-
-    local character = player.Character or player.CharacterAdded:Wait()
-    local mouse = player:GetMouse()
-
-    ------------------------------------------------------------------------
-    -- CONFIGURATION
-    ------------------------------------------------------------------------
-    local DEFAULT_CONFIG = {
-        autoStart = true,
-        autoRespawn = true,
-
-        rig = {
-            name = "ReanimateAlignFakeRig",
-            parentToCharacter = true,
-            rootSize = Vector3.new(2, 2, 1),
-            torsoSize = Vector3.new(2, 2, 1),
-            headSize = Vector3.new(2, 1, 1),
-            limbSize = Vector3.new(1, 2, 1),
-            hiddenTransparency = 0.99,
-            invisibleTransparency = 1,
-            rootToTorsoOffset = nil, -- nil = derive from the live character's neutral joints
-            limbColorFromBodyColors = true,
-            fallbackColor = Color3.fromRGB(204, 163, 132),
-        },
-
-        animations = {
-            enabled = true,
-            fadeTime = 0.12,
-            idleAltChance = 0.10,
-            walkReferenceSpeed = 14.5,
-            tracks = {
-                Idle     = { id = "180435571", priority = Enum.AnimationPriority.Idle,     looped = true },
-                IdleAlt  = { id = "180435792", priority = Enum.AnimationPriority.Idle,     looped = true },
-                Walk     = { id = "180426354", priority = Enum.AnimationPriority.Movement, looped = true },
-                Jump     = { id = "125750702", priority = Enum.AnimationPriority.Action,   looped = false },
-                Fall     = { id = "180436148", priority = Enum.AnimationPriority.Movement, looped = true },
-                Climb    = { id = "180436334", priority = Enum.AnimationPriority.Movement, looped = true },
-                Swim     = { id = "180426354", priority = Enum.AnimationPriority.Movement, looped = true },
-                SwimIdle = { id = "180435571", priority = Enum.AnimationPriority.Movement, looped = true },
-                Sit      = { id = "178130996", priority = Enum.AnimationPriority.Action,   looped = true },
-            },
-        },
-
-        align = {
-            rigidityEnabled = true,
-            reactionForceEnabled = false,
-            reactionTorqueEnabled = false,
-            applyAtCenterOfMass = true,
-            maxForce = 1000000000,
-            maxTorque = 1000000000,
-            responsiveness = 200,
-            allowAnchoredTargets = true,
-            allowOtherCharacters = true,
-            rejectFullyTransparent = true,
-        },
-
-        tools = {
-            enabled = true,
-            parentToBackpack = true,
-            tooltipPrefix = "Select a part for FakeRig ",
-            names = { "LeftArm", "RightArm", "LeftLeg", "RightLeg", "Torso", "Head" },
-        },
-
-        mirror = {
-            enabled = false,
-            copyToolPose = true,
-            rootTranslationLimit = 0.65,
-            sourceRigType = "R6", -- fixed contract; R15 is rejected
-        },
-
-        motorControl = {
-            enabled = true,
-            defaultMode = "override",
-            defaultWeight = 1,
-            defaultDuration = 0,
-            smoothTweens = true,
-        },
-
-        simulationRadius = {
-            enabled = false, -- keep false unless you intentionally use an executor environment
-            interval = 0.75,
-        },
-
-        debug = {
-            printStatus = true,
-            warnOnAnimationLoadFailure = true,
-        },
-    }
-
-    local function deepCopy(value)
-        if type(value) ~= "table" then return value end
-        local result = {}
-        for key, child in pairs(value) do
-            result[key] = deepCopy(child)
-        end
-        return result
+    local copy = {}
+    for key, child in pairs(value) do
+        copy[key] = deepCopy(child)
     end
+    return copy
+end
 
+local function makeError(code, message)
+    return { code = code, message = message }
+end
+
+local function fail(code, message)
+    return false, makeError(code, message)
+end
+
+local function isBasePart(value)
+    return typeof(value) == "Instance" and value:IsA("BasePart")
+end
+
+local function isCFrame(value)
+    return typeof(value) == "CFrame"
+end
+
+local function normalizeAnimationId(id)
+    local value = tostring(id or ""):gsub("%s+", "")
+    value = value:gsub("^rbxassetid://", "")
+    if value == "" or not value:match("^%d+$") then
+        return nil
+    end
+    return value
+end
+
+local function countKeys(dictionary)
+    local count = 0
+    for _ in pairs(dictionary) do
+        count += 1
+    end
+    return count
+end
+
+local function copyMap(source)
+    local result = {}
+    for key, value in pairs(source) do
+        result[key] = value
+    end
+    return result
+end
+
+local Engine = {}
+Engine.__index = Engine
+
+function Engine.new(options)
     local config = deepCopy(DEFAULT_CONFIG)
+    if type(options) == "table" then
+        for key, value in pairs(options) do
+            if type(value) == "table" and type(config[key]) == "table" then
+                for childKey, childValue in pairs(value) do
+                    config[key][childKey] = deepCopy(childValue)
+                end
+            else
+                config[key] = deepCopy(value)
+            end
+        end
+    end
 
-    local JOINT = {
-        LeftArm = "Left Shoulder",
-        RightArm = "Right Shoulder",
-        LeftLeg = "Left Hip",
-        RightLeg = "Right Hip",
-        Torso = "RootJoint",
-        Head = "Neck",
-    }
-
-    local R6_PART_NAME = {
-        LeftArm = "Left Arm",
-        RightArm = "Right Arm",
-        LeftLeg = "Left Leg",
-        RightLeg = "Right Leg",
-    }
-
-    local LIMB_NAMES = { "LeftArm", "RightArm", "LeftLeg", "RightLeg" }
-    local ALL_PART_NAMES = { "LeftArm", "RightArm", "LeftLeg", "RightLeg", "Torso", "Head" }
-
-    ------------------------------------------------------------------------
-    -- ENGINE STATE (public tables are intentionally exposed)
-    ------------------------------------------------------------------------
-    local Engine = {
-        version = "1.1.2",
+    local self = setmetatable({
+        version = VERSION,
+        player = localPlayer,
+        character = nil,
         config = config,
-        defaults = DEFAULT_CONFIG,
-        constants = {
-            JOINT = JOINT,
-            R6_PART_NAME = R6_PART_NAME,
-            LIMB_NAMES = LIMB_NAMES,
-            ALL_PART_NAMES = ALL_PART_NAMES,
-        },
+        errorCodes = ERROR_CODES,
 
-        player = player,
-        character = character,
-        rig = nil,
-        fakeRootPart = nil,
-        fakeTorso = nil,
-        fakeHead = nil,
-        torsoWeld = nil,
-        animationController = nil,
-        animator = nil,
-
-        parts = {},
-        motors = {},
-        states = {},
-        nativeTracks = {},
-        nativeAnimations = {},
-        nativeTrackName = nil,
-        nativeAnimator = nil,
-        tools = {},
-        Joints = {},
-        joints = {},
-        poseLibrary = {},
-        motorDefaults = {},
-        _motorOverrides = {},
-        _lastMotorApplied = {},
-        _motorControlConnection = nil,
-
-        autoMirror = true,
-        playerMirrorEnabled = false,
-        playerMirrorDebug = { animatorCount = 0, trackCount = 0 },
-
+        _state = "stopped",
+        _status = "Not initialized",
         _started = false,
-        _destroying = false,
-        _heartbeatConnection = nil,
-        _characterConnection = nil,
-        _mirrorConnection = nil,
-        _characterDescendantConnection = nil,
-        _toolPoseConnection = nil,
-        _toolPoseBaseTransform = nil,
+        _shutdown = false,
+        _generation = 0,
+
+        _character = nil,
+        _humanoid = nil,
+        _rig = nil,
+        _fakeRootPart = nil,
+        _fakeTorso = nil,
+        _fakeHead = nil,
+        _rootWeld = nil,
+        _animationController = nil,
+        _animator = nil,
+        _parts = {},
+        _motors = {},
+        _motorDefaults = {},
+
+        _bindings = {},
+        _bindingsBySlot = {},
+        _constraints = {},
+        _tools = {},
         _toolConnections = {},
-        _sourceAnimatorConnections = {},
-        _mirroredSourceTracks = {},
-        _sourceMotorMap = nil,
-        _toolPoseAlpha = 0,
-        _simulationRadiusGeneration = 0,
-        _simulationRadiusEnabled = false,
-        _lastStatus = nil,
-    }
+        _connections = {},
+        _schedulerConnection = nil,
+        _characterConnection = nil,
+        _humanoidDiedConnection = nil,
+        _rigConnections = {},
+        _rigRecoveryPending = false,
 
-    ------------------------------------------------------------------------
-    -- SMALL HELPERS
-    ------------------------------------------------------------------------
-    local function status(message)
-        Engine._lastStatus = tostring(message)
-        if config.debug.printStatus then
-            print("[ReanimateAlignEngine] " .. Engine._lastStatus)
-        end
+        _nativeTracks = {},
+        _nativeAnimations = {},
+        _externalTracks = {},
+        _defaultTrackName = nil,
+        _autoLocomotion = true,
+        _locomotionAccumulator = 0,
+
+        _layers = {},
+        _orderedLayers = {},
+        _layerOrder = 0,
+        _animationCounter = 0,
+        _proceduralAnimations = {},
+        _lastApplied = {},
+        _poseLibrary = {},
+
+        _playerMirrorEnabled = false,
+        _sourceMotors = nil,
+        _mirrorConnections = {},
+        _toolHoldAlpha = 0,
+
+        _warnings = {},
+    }, Engine)
+
+    return self
+end
+
+-- Core / resource ownership -------------------------------------------------
+
+function Engine:_SetStatus(message)
+    self._status = tostring(message)
+    if self.config.debug.printStatus then
+        print("[RephoriaEngine] " .. self._status)
+    end
+end
+
+function Engine:_Warn(message)
+    table.insert(self._warnings, tostring(message))
+    warn("[RephoriaEngine] " .. tostring(message))
+end
+
+function Engine:_Connect(signal, callback)
+    local connection = signal:Connect(callback)
+    self._connections[connection] = true
+    return connection
+end
+
+function Engine:_Disconnect(connection)
+    if connection then
+        connection:Disconnect()
+        self._connections[connection] = nil
+    end
+end
+
+function Engine:_DisconnectAll()
+    for connection in pairs(self._connections) do
+        connection:Disconnect()
+        self._connections[connection] = nil
+    end
+    self._schedulerConnection = nil
+    self._characterConnection = nil
+    self._humanoidDiedConnection = nil
+    table.clear(self._toolConnections)
+    table.clear(self._mirrorConnections)
+    table.clear(self._rigConnections)
+end
+
+function Engine:_DestroyOwned(instance)
+    if instance and instance.Parent then
+        instance:Destroy()
+    end
+end
+
+function Engine:GetConfig()
+    return deepCopy(self.config)
+end
+
+function Engine:Configure(path, value)
+    if self._started then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Configure is only available while the engine is stopped")
     end
 
-    local function safeDisconnect(connection)
-        if connection then
-            pcall(function() connection:Disconnect() end)
-        end
-    end
-
-    local function safeDestroy(object)
-        if object then
-            pcall(function() object:Destroy() end)
-        end
-    end
-
-    local function getHumanoid()
-        return character and character:FindFirstChildOfClass("Humanoid") or nil
-    end
-
-    -- Deliberately strict: this engine's fake skeleton, joint basis and native
-    -- animation set are classic six-part R6. It does not silently retarget R15.
-    local REQUIRED_R6_MOTORS = {
-        "RootJoint", "Neck", "Right Shoulder", "Left Shoulder", "Right Hip", "Left Hip",
-    }
-
-    local function validateR6Character(model)
-        model = model or character
-        if not model or not model:IsA("Model") then
-            return false, "Character model is missing"
-        end
-        local humanoid = model:FindFirstChildOfClass("Humanoid")
-        if not humanoid then
-            return false, "Character has no Humanoid"
-        end
-        if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
-            return false, "R6 only: current Humanoid.RigType is " .. tostring(humanoid.RigType)
-        end
-        for _, name in ipairs({ "HumanoidRootPart", "Torso", "Head" }) do
-            local part = model:FindFirstChild(name)
-            if not part or not part:IsA("BasePart") then
-                return false, "R6 body part is missing: " .. name
+    if type(path) == "table" then
+        for key, nextValue in pairs(path) do
+            if self.config[key] == nil then
+                return fail(ERROR_CODES.INVALID_ARGUMENT, "Unknown configuration section: " .. tostring(key))
             end
-        end
-        local expectedJoints = {
-            RootJoint = { "HumanoidRootPart", "Torso" },
-            Neck = { "Torso", "Head" },
-            ["Right Shoulder"] = { "Torso", "Right Arm" },
-            ["Left Shoulder"] = { "Torso", "Left Arm" },
-            ["Right Hip"] = { "Torso", "Right Leg" },
-            ["Left Hip"] = { "Torso", "Left Leg" },
-        }
-        local found = {}
-        for _, descendant in ipairs(model:GetDescendants()) do
-            if descendant:IsA("Motor6D") and expectedJoints[descendant.Name]
-                and (not Engine.rig or not descendant:IsDescendantOf(Engine.rig)) then
-                found[descendant.Name] = descendant
-            end
-        end
-        for name, expected in pairs(expectedJoints) do
-            local motor = found[name]
-            if not motor then return false, "R6 Motor6D is missing: " .. name end
-            if not motor.Part0 or not motor.Part1
-                or motor.Part0.Name ~= expected[1] or motor.Part1.Name ~= expected[2] then
-                return false, "Invalid R6 joint endpoints for Motor6D: " .. name
+            if type(self.config[key]) == "table" and type(nextValue) == "table" then
+                for childKey, childValue in pairs(nextValue) do
+                    self.config[key][childKey] = deepCopy(childValue)
+                end
+            else
+                self.config[key] = deepCopy(nextValue)
             end
         end
         return true
     end
 
-    local function waitForR6Character(model, timeout)
-        if not model then return false, "Character model is missing" end
-        timeout = tonumber(timeout) or 10
-        local deadline = os.clock() + timeout
-        local function waitChild(parent, name)
-            if not parent then return nil end
-            local existing = parent:FindFirstChild(name)
-            if existing then return existing end
-            return parent:WaitForChild(name, math.max(0, deadline - os.clock()))
-        end
+    if type(path) ~= "string" or path == "" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Configure expects a dotted path or a table")
+    end
 
-        local humanoid = waitChild(model, "Humanoid")
-        if not humanoid then return false, "Humanoid did not load" end
-        if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
-            return false, "R6 only: current Humanoid.RigType is " .. tostring(humanoid.RigType)
+    local cursor = self.config
+    local keys = {}
+    for key in path:gmatch("[^%.]+") do
+        table.insert(keys, key)
+    end
+    for index = 1, #keys - 1 do
+        cursor = cursor[keys[index]]
+        if type(cursor) ~= "table" then
+            return fail(ERROR_CODES.INVALID_ARGUMENT, "Invalid configuration path: " .. path)
         end
-        local root = waitChild(model, "HumanoidRootPart")
-        local torso = waitChild(model, "Torso")
-        local head = waitChild(model, "Head")
-        if not root or not torso or not head then
-            return false, "R6 body parts did not finish loading before timeout"
+    end
+    if #keys == 0 then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Configuration path is empty")
+    end
+    local schemaCursor = DEFAULT_CONFIG
+    for index = 1, #keys - 1 do
+        schemaCursor = type(schemaCursor) == "table" and schemaCursor[keys[index]] or nil
+    end
+    local leaf = keys[#keys]
+    local knownLeaf = type(schemaCursor) == "table" and schemaCursor[leaf] ~= nil
+    if path == "rig.rootToTorsoOffset" then
+        knownLeaf = true
+    end
+    if not knownLeaf then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Unknown configuration path: " .. path)
+    end
+    cursor[leaf] = value
+    return true
+end
+
+function Engine:GetStatus()
+    return self._status
+end
+
+function Engine:GetCharacter()
+    return self._character
+end
+
+function Engine:GetHumanoid()
+    return self._humanoid
+end
+
+function Engine:GetRootPart()
+    return self._character and self._character:FindFirstChild("HumanoidRootPart") or nil
+end
+
+function Engine:GetRig()
+    return self._rig
+end
+
+function Engine:GetAnimator()
+    return self._animator
+end
+
+function Engine:IsReady()
+    return self._started and self._state == "running"
+        and self._character ~= nil and self._character.Parent ~= nil
+        and self._humanoid ~= nil and self._humanoid.Parent ~= nil
+        and self._rig ~= nil and self._rig.Parent ~= nil
+        and self._animator ~= nil and self._animator.Parent ~= nil
+        and self._fakeTorso ~= nil and self._fakeTorso.Parent ~= nil
+end
+
+function Engine:IsR6Character(model)
+    model = model or self._character or localPlayer.Character
+    if not model or not model:IsA("Model") then
+        return false, "Character model is missing"
+    end
+
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        return false, "Character has no Humanoid"
+    end
+    if humanoid.RigType ~= Enum.HumanoidRigType.R6 then
+        return false, "R6 only: Humanoid.RigType is " .. tostring(humanoid.RigType)
+    end
+
+    local bodyParts = {}
+    for _, name in ipairs({ "HumanoidRootPart", "Torso", "Head", "Right Arm", "Left Arm", "Right Leg", "Left Leg" }) do
+        local part = model:FindFirstChild(name)
+        if not isBasePart(part) then
+            return false, "R6 body part is missing or invalid: " .. name
         end
-        for _, name in ipairs(REQUIRED_R6_MOTORS) do
-            local parent = name == "RootJoint" and root or torso
-            if not waitChild(parent, name) then
-                return false, "R6 Motor6D did not load: " .. name
+        bodyParts[name] = part
+    end
+
+    local foundMotors = {}
+    for _, descendant in ipairs(model:GetDescendants()) do
+        if descendant:IsA("Motor6D") and REQUIRED_MOTOR_PARTS[descendant.Name] then
+            local expected = REQUIRED_MOTOR_PARTS[descendant.Name]
+            if descendant.Part0 == bodyParts[expected[1]] and descendant.Part1 == bodyParts[expected[2]] then
+                foundMotors[descendant.Name] = descendant
             end
         end
-        return validateR6Character(model)
     end
 
-    local function getRootPart()
-        local root = character and character:FindFirstChild("HumanoidRootPart")
-        return root and root:IsA("BasePart") and root or nil
+    for motorName in pairs(REQUIRED_MOTOR_PARTS) do
+        if not foundMotors[motorName] then
+            return false, "Required R6 Motor6D is missing or has invalid endpoints: " .. motorName
+        end
+    end
+    return true
+end
+
+function Engine:_WaitForCharacter(timeout, requestedModel)
+    local deadline = os.clock() + math.max(0, tonumber(timeout) or self.config.waitTimeout)
+    local model = requestedModel or localPlayer.Character
+    while not model and os.clock() < deadline do
+        task.wait(0.05)
+        model = localPlayer.Character
+    end
+    if not model then
+        return nil, makeError(ERROR_CODES.INVALID_RIG, "LocalPlayer.Character did not appear before timeout")
     end
 
-    local function getBackpack(waitForIt)
-        return player:FindFirstChildOfClass("Backpack")
-            or (waitForIt and player:WaitForChild("Backpack"))
-    end
-
-    local function isBasePart(instance)
-        return instance ~= nil and instance:IsA("BasePart")
-    end
-
-    local function hasHumanoidAncestor(part)
-        local model = part and part:FindFirstAncestorOfClass("Model")
-        return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
-    end
-
-    local function normalizeAnimationId(id)
-        local value = tostring(id or ""):gsub("%s+", "")
-        value = value:gsub("^rbxassetid://", "")
-        if value == "" or not value:match("^%d+$") then
+    local function waitChild(parent, name)
+        if not parent then
             return nil
         end
-        return value
+        local remaining = math.max(0, deadline - os.clock())
+        return parent:FindFirstChild(name) or parent:WaitForChild(name, remaining)
     end
 
-    local function getMotorByName(model, motorName)
-        if not model then return nil end
-        for _, descendant in ipairs(model:GetDescendants()) do
-            if descendant:IsA("Motor6D") and descendant.Name == motorName then
-                return descendant
+    local humanoid = waitChild(model, "Humanoid")
+    if not humanoid then
+        return nil, makeError(ERROR_CODES.INVALID_RIG, "Humanoid did not load before timeout")
+    end
+    for _, name in ipairs({ "HumanoidRootPart", "Torso", "Head", "Right Arm", "Left Arm", "Right Leg", "Left Leg" }) do
+        if not waitChild(model, name) then
+            return nil, makeError(ERROR_CODES.INVALID_RIG, "R6 body part did not load: " .. name)
+        end
+    end
+    for motorName, endpoints in pairs(REQUIRED_MOTOR_PARTS) do
+        local parent = endpoints[1] == "HumanoidRootPart" and model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso")
+        if not waitChild(parent, motorName) then
+            return nil, makeError(ERROR_CODES.INVALID_RIG, "R6 Motor6D did not load: " .. motorName)
+        end
+    end
+
+    local valid, reason = self:IsR6Character(model)
+    if not valid then
+        return nil, makeError(ERROR_CODES.INVALID_RIG, reason)
+    end
+    return model
+end
+
+-- Rig Management -----------------------------------------------------------
+
+function Engine:_GetMotorByName(model, motorName)
+    if not model then
+        return nil
+    end
+    for _, descendant in ipairs(model:GetDescendants()) do
+        if descendant:IsA("Motor6D") and descendant.Name == motorName then
+            return descendant
+        end
+    end
+    return nil
+end
+
+function Engine:_GetRootToTorsoOffset(rootPart)
+    if isCFrame(self.config.rig.rootToTorsoOffset) then
+        return self.config.rig.rootToTorsoOffset
+    end
+
+    local rootJoint = self:_GetMotorByName(self._character, "RootJoint")
+    if rootJoint and rootJoint.Part0 == rootPart then
+        -- Neutral R6 joint placement: Part1 = Part0 * C0 * inverse(C1).
+        return rootJoint.C0 * rootJoint.C1:Inverse()
+    end
+    local torso = self._character and self._character:FindFirstChild("Torso")
+    if isBasePart(torso) then
+        return rootPart.CFrame:ToObjectSpace(torso.CFrame)
+    end
+    return CFrame.new(0, 1, 0)
+end
+
+function Engine:_MakeRigPart(name, size, frame, parent, transparency)
+    local part = Instance.new("Part")
+    part.Name = name
+    part.Size = size
+    part.CFrame = frame
+    part.Transparency = transparency
+    part.LocalTransparencyModifier = transparency
+    part.CanCollide = false
+    part.CanTouch = false
+    part.CanQuery = false
+    part.Massless = true
+    part.CastShadow = false
+    part.TopSurface = Enum.SurfaceType.Smooth
+    part.BottomSurface = Enum.SurfaceType.Smooth
+    part.Material = Enum.Material.SmoothPlastic
+    part.Parent = parent
+    return part
+end
+
+function Engine:_HasIntactRig()
+    if not self._rig or not self._rig.Parent or not self._fakeRootPart or not self._fakeRootPart.Parent
+        or not self._fakeRootPart:IsDescendantOf(self._rig)
+        or not self._fakeTorso or not self._fakeTorso.Parent or not self._fakeHead or not self._fakeHead.Parent
+        or not self._rootWeld or not self._rootWeld.Parent
+        or not self._animationController or not self._animationController.Parent
+        or not self._animationController:IsDescendantOf(self._rig)
+        or not self._animator or not self._animator.Parent or not self._animator:IsDescendantOf(self._rig) then
+        return false
+    end
+
+    local expectedParts = {
+        Torso = self._fakeTorso,
+        Head = self._fakeHead,
+        RightArm = self._parts.RightArm,
+        LeftArm = self._parts.LeftArm,
+        RightLeg = self._parts.RightLeg,
+        LeftLeg = self._parts.LeftLeg,
+    }
+    for slot, part in pairs(expectedParts) do
+        if not part or not part.Parent or not part:IsDescendantOf(self._rig) then
+            return false
+        end
+        local motorName = JOINT_FOR_SLOT[slot]
+        local motor = self._motors[motorName]
+        if not motor or not motor.Parent then
+            return false
+        end
+        local expectedPart0 = slot == "Torso" and self._fakeRootPart or self._fakeTorso
+        if motor.Part0 ~= expectedPart0 or motor.Part1 ~= part then
+            return false
+        end
+    end
+
+    return self._rootWeld.Part0 == self:GetRootPart()
+        and self._rootWeld.Part1 == self._fakeRootPart
+end
+
+function Engine:_WatchRigIntegrity()
+    local rig = self._rig
+    if not rig then
+        return
+    end
+    for _, connection in ipairs(self._rigConnections) do
+        self:_Disconnect(connection)
+    end
+    table.clear(self._rigConnections)
+
+    local function scheduleCheck()
+        task.defer(function()
+            if self._rig ~= rig or not self._started or self._shutdown or self._state ~= "running" then
+                return
+            end
+            if not self:_HasIntactRig() then
+                self:_RecoverRig(rig)
+            end
+        end)
+    end
+
+    table.insert(self._rigConnections, self:_Connect(rig.DescendantRemoving, function(descendant)
+        if descendant:IsA("BasePart") or descendant:IsA("Motor6D")
+            or descendant:IsA("Animator") or descendant:IsA("AnimationController") then
+            scheduleCheck()
+        end
+    end))
+    table.insert(self._rigConnections, self:_Connect(rig.AncestryChanged, function(_, parent)
+        if parent == nil then
+            scheduleCheck()
+        end
+    end))
+end
+
+function Engine:_RecoverRig(damagedRig)
+    if self._rigRecoveryPending or not self._started or self._shutdown
+        or self._state ~= "running" or self._rig ~= damagedRig then
+        return
+    end
+    if self:_HasIntactRig() then
+        return
+    end
+
+    self._rigRecoveryPending = true
+    self._generation += 1
+    local generation = self._generation
+    local character = self._character or localPlayer.Character
+    local resumeMirror = self._playerMirrorEnabled
+    local resumeLocomotion = self._autoLocomotion
+
+    task.spawn(function()
+        if not self._started or self._shutdown or self._generation ~= generation then
+            self._rigRecoveryPending = false
+            return
+        end
+        self._state = "recovering"
+        self:_SetStatus("FakeRig structure changed; rebuilding owned rig resources")
+        self:_CleanupCharacterResources()
+
+        local model = localPlayer.Character or character
+        local ok, result = self:_InitializeCharacter(model, self.config.waitTimeout, generation)
+        if self._generation ~= generation or not self._started or self._shutdown then
+            self._rigRecoveryPending = false
+            return
+        end
+        if not ok then
+            self:_CleanupCharacterResources()
+            self._state = "waiting_for_respawn"
+            self:_Warn("FakeRig recovery failed: " .. tostring(result.message))
+            self._rigRecoveryPending = false
+            return
+        end
+
+        self._state = "running"
+        self._autoLocomotion = resumeLocomotion
+        self._locomotionAccumulator = 0
+        self:LoadDefaultAnimations()
+        self:_ConnectHumanoidDeath()
+        if self.config.tools.enabled then
+            self:CreateSelectionTools()
+        end
+        if resumeMirror then
+            local mirrorOk, mirrorError = self:StartPlayerMirror()
+            if not mirrorOk then
+                self:_Warn("Player Mirror could not resume after rig recovery: " .. tostring(mirrorError.message))
+            end
+        end
+        self:_SetStatus("FakeRig recovered; previous part bindings were detached")
+        self._rigRecoveryPending = false
+    end)
+end
+
+function Engine:_EnsureRig()
+    local valid, reason = self:IsR6Character(self._character)
+    if not valid then
+        return nil, makeError(ERROR_CODES.INVALID_RIG, reason)
+    end
+
+    local rootJoint = self._motors.RootJoint
+    if self._rig and self._rig.Parent and self._fakeRootPart and self._fakeTorso
+        and self._fakeRootPart.Parent and self._fakeTorso.Parent
+        and self._rootWeld and self._rootWeld.Parent
+        and rootJoint and rootJoint.Parent and rootJoint.Part0 == self._fakeRootPart
+        and rootJoint.Part1 == self._fakeTorso
+        and self._animationController and self._animationController.Parent
+        and self._animator and self._animator.Parent then
+        return self._rig
+    end
+
+    if self._rig then
+        self:DetachAllParts()
+        self:StopAnimations(0)
+        self:_DestroyDefaultTracks()
+        for track, record in pairs(self._externalTracks) do
+            self:_Disconnect(record.destroyConnection)
+            if track then
+                track:Destroy()
+            end
+            if record.animation and record.animation.Parent then
+                record.animation:Destroy()
+            end
+            self._externalTracks[track] = nil
+        end
+        self:_DestroyRig()
+    end
+
+    local playerRoot = self:GetRootPart()
+    if not playerRoot then
+        return nil, makeError(ERROR_CODES.INVALID_RIG, "HumanoidRootPart is missing")
+    end
+
+    local rig = Instance.new("Model")
+    rig.Name = self.config.rig.name
+    rig.Parent = self.config.rig.parentToCharacter and self._character or workspace
+
+    local rootToTorso = self:_GetRootToTorsoOffset(playerRoot)
+    local fakeRoot = self:_MakeRigPart(
+        "HumanoidRootPart", self.config.rig.rootSize,
+        playerRoot.CFrame, rig, self.config.rig.invisibleTransparency
+    )
+    local fakeTorso = self:_MakeRigPart(
+        "Torso", self.config.rig.torsoSize,
+        playerRoot.CFrame * rootToTorso, rig, self.config.rig.invisibleTransparency
+    )
+
+    local rootWeld = Instance.new("Weld")
+    rootWeld.Name = "RPE_RootWeld"
+    rootWeld.Part0 = playerRoot
+    rootWeld.Part1 = fakeRoot
+    rootWeld.C0 = IDENTITY
+    rootWeld.C1 = IDENTITY
+    rootWeld.Parent = playerRoot
+
+    local rootMotor = Instance.new("Motor6D")
+    rootMotor.Name = "RootJoint"
+    rootMotor.Part0 = fakeRoot
+    rootMotor.Part1 = fakeTorso
+    rootMotor.C0 = rootToTorso
+    rootMotor.C1 = IDENTITY
+    rootMotor.Transform = IDENTITY
+    rootMotor.Parent = fakeRoot
+
+    local controller = Instance.new("AnimationController")
+    controller.Name = "AnimationController"
+    controller.Parent = rig
+
+    local animator = Instance.new("Animator")
+    animator.Name = "Animator"
+    animator.Parent = controller
+
+    self._rig = rig
+    self._fakeRootPart = fakeRoot
+    self._fakeTorso = fakeTorso
+    self._rootWeld = rootWeld
+    self._animationController = controller
+    self._animator = animator
+    self._parts = { Torso = fakeTorso }
+    self._motors = { RootJoint = rootMotor }
+
+    return rig
+end
+
+function Engine:_GetLimbColor(side)
+    if self.config.rig.limbColorFromBodyColors then
+        local bodyColors = self._character and self._character:FindFirstChildOfClass("BodyColors")
+        if bodyColors then
+            local color = side == "Left" and bodyColors.LeftArmColor3 or bodyColors.RightArmColor3
+            if typeof(color) == "Color3" then
+                return color
+            end
+        end
+    end
+
+    local head = self._character and self._character:FindFirstChild("Head")
+    if isBasePart(head) then
+        return head.Color
+    end
+    return self.config.rig.fallbackColor
+end
+
+function Engine:_EnsureLimb(slot)
+    if slot ~= "RightArm" and slot ~= "LeftArm" and slot ~= "RightLeg" and slot ~= "LeftLeg" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Unknown R6 limb slot: " .. tostring(slot))
+    end
+    local rig, rigError = self:_EnsureRig()
+    if not rig then
+        return nil, rigError
+    end
+
+    local existingPart = self._parts[slot]
+    local jointName = JOINT_FOR_SLOT[slot]
+    local existingMotor = self._motors[jointName]
+    if existingPart and existingPart.Parent and existingMotor and existingMotor.Parent then
+        return existingPart, existingMotor
+    end
+
+    local names = {
+        RightArm = { "Right Arm", "Right", CFrame.new(1, 0.5, 0) * CFrame.Angles(0, math.rad(90), 0), CFrame.new(-0.5, 0.5, 0) * CFrame.Angles(0, math.rad(90), 0) },
+        LeftArm = { "Left Arm", "Left", CFrame.new(-1, 0.5, 0) * CFrame.Angles(0, math.rad(-90), 0), CFrame.new(0.5, 0.5, 0) * CFrame.Angles(0, math.rad(-90), 0) },
+        RightLeg = { "Right Leg", "Right", CFrame.new(1, -1, 0) * CFrame.Angles(0, math.rad(90), 0), CFrame.new(0.5, 1, 0) * CFrame.Angles(0, math.rad(90), 0) },
+        LeftLeg = { "Left Leg", "Left", CFrame.new(-1, -1, 0) * CFrame.Angles(0, math.rad(-90), 0), CFrame.new(-0.5, 1, 0) * CFrame.Angles(0, math.rad(-90), 0) },
+    }
+    local data = names[slot]
+    local fakePart = existingPart and existingPart.Parent and existingPart or self:_MakeRigPart(
+        data[1], self.config.rig.limbSize, self._fakeTorso.CFrame,
+        rig, self.config.rig.hiddenTransparency
+    )
+    fakePart.Color = self:_GetLimbColor(data[2])
+
+    if existingMotor and existingMotor.Parent then
+        existingMotor:Destroy()
+    end
+    local motor = Instance.new("Motor6D")
+    motor.Name = jointName
+    motor.Part0 = self._fakeTorso
+    motor.Part1 = fakePart
+    motor.C0 = data[3]
+    motor.C1 = data[4]
+    motor.Transform = IDENTITY
+    motor.Parent = self._fakeTorso
+
+    self._parts[slot] = fakePart
+    self._motors[jointName] = motor
+    return fakePart, motor
+end
+
+function Engine:_EnsureHead()
+    local rig, rigError = self:_EnsureRig()
+    if not rig then
+        return nil, rigError
+    end
+    if self._fakeHead and self._fakeHead.Parent and self._motors.Neck and self._motors.Neck.Parent then
+        return self._fakeHead, self._motors.Neck
+    end
+
+    local head = self._fakeHead and self._fakeHead.Parent and self._fakeHead or self:_MakeRigPart(
+        "Head", self.config.rig.headSize,
+        self._fakeTorso.CFrame * CFrame.new(0, 1.5, 0),
+        rig, self.config.rig.invisibleTransparency
+    )
+    local sourceHead = self._character and self._character:FindFirstChild("Head")
+    if isBasePart(sourceHead) then
+        head.Color = sourceHead.Color
+    end
+
+    local oldNeck = self._motors.Neck
+    if oldNeck and oldNeck.Parent then
+        oldNeck:Destroy()
+    end
+    local neck = Instance.new("Motor6D")
+    neck.Name = "Neck"
+    neck.Part0 = self._fakeTorso
+    neck.Part1 = head
+    neck.C0 = CFrame.new(0, 1, 0)
+    neck.C1 = CFrame.new(0, -0.5, 0)
+    neck.Transform = IDENTITY
+    neck.Parent = self._fakeTorso
+
+    self._fakeHead = head
+    self._parts.Head = head
+    self._motors.Neck = neck
+    return head, neck
+end
+
+function Engine:_EnsureAllParts()
+    local rig, rigError = self:_EnsureRig()
+    if not rig then
+        return false, rigError
+    end
+    for _, slot in ipairs({ "RightArm", "LeftArm", "RightLeg", "LeftLeg" }) do
+        local part, motorError = self:_EnsureLimb(slot)
+        if not part then
+            return false, motorError
+        end
+    end
+    local head, headError = self:_EnsureHead()
+    if not head then
+        return false, headError
+    end
+
+    for _, motorName in ipairs(MOTOR_ORDER) do
+        local motor = self._motors[motorName]
+        if motor and not self._motorDefaults[motorName] then
+            self._motorDefaults[motorName] = {
+                C0 = motor.C0,
+                C1 = motor.C1,
+                Enabled = motor.Enabled,
+            }
+        end
+    end
+    self:_WatchRigIntegrity()
+    return true
+end
+
+function Engine:EnsureRig()
+    return self:_EnsureRig()
+end
+
+function Engine:EnsureLimb(name)
+    local slot = SLOT_ALIASES[name] or name
+    local part, motorOrError = self:_EnsureLimb(slot)
+    if not part then
+        return nil, motorOrError
+    end
+    return part, motorOrError
+end
+
+function Engine:EnsureHead()
+    return self:_EnsureHead()
+end
+
+function Engine:EnsureAllParts()
+    return self:_EnsureAllParts()
+end
+
+function Engine:_DestroyRig()
+    for _, connection in ipairs(self._rigConnections) do
+        self:_Disconnect(connection)
+    end
+    table.clear(self._rigConnections)
+    if self._rig then
+        self._rig:Destroy()
+    end
+    if self._rootWeld then
+        self._rootWeld:Destroy()
+    end
+    self._rig = nil
+    self._fakeRootPart = nil
+    self._fakeTorso = nil
+    self._fakeHead = nil
+    self._rootWeld = nil
+    self._animationController = nil
+    self._animator = nil
+    self._parts = {}
+    self._motors = {}
+    self._motorDefaults = {}
+    table.clear(self._lastApplied)
+end
+
+-- Constraint Manager / Part Binding ---------------------------------------
+
+function Engine:_GetRigPartForSlot(slot)
+    if slot == "Torso" then
+        return self._fakeTorso
+    elseif slot == "Head" then
+        return self._fakeHead
+    end
+    return self._parts[slot]
+end
+
+function Engine:_NormalizeSlot(slot, part)
+    local normalized = slot and (SLOT_ALIASES[slot] or (JOINT_FOR_SLOT[slot] and slot)) or nil
+    if normalized then
+        return normalized
+    end
+    if part and PART_NAME_TO_SLOT[part.Name] then
+        return PART_NAME_TO_SLOT[part.Name]
+    end
+    return nil
+end
+
+local TARGET_PART_PROPERTIES = {
+    Anchored = "boolean",
+    Massless = "boolean",
+    CanCollide = "boolean",
+    CanTouch = "boolean",
+    CanQuery = "boolean",
+}
+
+local function isFiniteNumber(value)
+    return type(value) == "number" and value == value
+        and value > -math.huge and value < math.huge
+end
+
+local function validNonNegativeNumber(value)
+    return isFiniteNumber(value) and value >= 0
+end
+
+function Engine:_ResolveAlignSettings(options)
+    local settings = copyMap(self.config.align)
+    for key, value in pairs(options.align or {}) do
+        settings[key] = value
+    end
+
+    if settings.mode ~= "TwoAttachment" and settings.mode ~= "OneAttachment" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT,
+            "align.mode must be 'TwoAttachment' or 'OneAttachment'")
+    end
+
+    local boolKeys = {
+        "rigidityEnabled", "reactionForceEnabled", "reactionTorqueEnabled",
+        "applyAtCenterOfMass", "allowAnchoredTargets", "allowCharacterTargets",
+        "rejectFullyTransparent",
+    }
+    for _, key in ipairs(boolKeys) do
+        if settings[key] ~= nil and type(settings[key]) ~= "boolean" then
+            return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "align." .. key .. " must be a boolean")
+        end
+    end
+
+    for _, key in ipairs({ "maxForce", "maxTorque", "maxVelocity", "maxAngularVelocity", "responsiveness" }) do
+        if settings[key] ~= nil and not validNonNegativeNumber(settings[key]) then
+            return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "align." .. key .. " must be a non-negative number")
+        end
+    end
+    if settings.responsiveness ~= nil
+        and (settings.responsiveness < 5 or settings.responsiveness > 200) then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT,
+            "align.responsiveness must be between 5 and 200")
+    end
+
+    return settings
+end
+
+function Engine:_TrackConstraint(constraint)
+    self._constraints[constraint] = true
+    return constraint
+end
+
+function Engine:_UntrackConstraint(constraint)
+    self._constraints[constraint] = nil
+end
+
+function Engine:_DestroyBindingResources(binding, restoreProperties)
+    if binding.destroyConnection then
+        self:_Disconnect(binding.destroyConnection)
+        binding.destroyConnection = nil
+    end
+    if binding.ancestryConnection then
+        self:_Disconnect(binding.ancestryConnection)
+        binding.ancestryConnection = nil
+    end
+    for _, connection in ipairs(binding.resourceConnections or {}) do
+        self:_Disconnect(connection)
+    end
+    binding.resourceConnections = {}
+
+    for _, constraint in ipairs(binding.constraints) do
+        self:_UntrackConstraint(constraint)
+        if constraint.Parent then
+            constraint:Destroy()
+        end
+    end
+    for _, attachment in ipairs(binding.attachments) do
+        if attachment.Parent then
+            attachment:Destroy()
+        end
+    end
+
+    local target = binding.part
+    if restoreProperties and target and binding.originalProperties then
+        for property, oldValue in pairs(binding.originalProperties) do
+            -- Cleanup must continue even if the target begins destruction while
+            -- a property is being restored.
+            pcall(function()
+                target[property] = oldValue
+            end)
+        end
+    end
+end
+
+function Engine:_DetachBinding(part, restoreProperties)
+    local binding = self._bindings[part]
+    if not binding then
+        return false
+    end
+
+    self._bindings[part] = nil
+    if self._bindingsBySlot[binding.slot] == binding then
+        self._bindingsBySlot[binding.slot] = nil
+    end
+    self:_DestroyBindingResources(binding, restoreProperties ~= false)
+    self:_SetStatus("Detached " .. part.Name .. " from FakeRig." .. binding.slot)
+    return true
+end
+
+function Engine:_ValidatePartBinding(part, options)
+    if not isBasePart(part) then
+        return nil, makeError(ERROR_CODES.INVALID_PART, "AttachPart expects a BasePart Instance")
+    end
+    if not part.Parent then
+        return nil, makeError(ERROR_CODES.RESOURCE_DESTROYED, "The BasePart has no parent and may have been destroyed")
+    end
+    if not self:IsReady() then
+        return nil, makeError(ERROR_CODES.ENGINE_NOT_RUNNING, "Call :Start() before attaching parts")
+    end
+    if self._bindings[part] then
+        return nil, makeError(ERROR_CODES.ALREADY_ATTACHED, "This BasePart is already registered")
+    end
+    if self._character and part:IsDescendantOf(self._character) then
+        return nil, makeError(ERROR_CODES.INVALID_PART, "Parts belonging to the local character cannot be attached as targets")
+    end
+    if self._rig and part:IsDescendantOf(self._rig) then
+        return nil, makeError(ERROR_CODES.INVALID_PART, "FakeRig-owned parts cannot be registered as external targets")
+    end
+
+    local humanoidModel = part:FindFirstAncestorOfClass("Model")
+    local targetHumanoid = humanoidModel and humanoidModel:FindFirstChildOfClass("Humanoid")
+    if targetHumanoid and not self.config.align.allowCharacterTargets then
+        return nil, makeError(ERROR_CODES.INVALID_PART, "Character targets are disabled by align.allowCharacterTargets")
+    end
+    if self.config.align.rejectFullyTransparent and part.Transparency >= 1 then
+        return nil, makeError(ERROR_CODES.INVALID_PART, "Fully transparent BaseParts are not selectable targets")
+    end
+
+    local slot = self:_NormalizeSlot(options.slot or options.rigPart, part)
+    if not slot then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT,
+            "Cannot infer an R6 slot from " .. part.Name .. "; pass options.slot (for example {slot = 'RightArm'})")
+    end
+    if self._bindingsBySlot[slot] then
+        return nil, makeError(ERROR_CODES.SLOT_OCCUPIED, "FakeRig slot " .. slot .. " already has a registered target")
+    end
+
+    if options.align ~= nil and type(options.align) ~= "table" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "options.align must be a table")
+    end
+    if options.enabled ~= nil and type(options.enabled) ~= "boolean" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "options.enabled must be a boolean")
+    end
+    if options.modifyTargetProperties ~= nil and type(options.modifyTargetProperties) ~= "boolean" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "options.modifyTargetProperties must be a boolean")
+    end
+
+    local settings, settingsError = self:_ResolveAlignSettings(options)
+    if not settings then
+        return nil, settingsError
+    end
+    if part.Anchored and not settings.allowAnchoredTargets then
+        return nil, makeError(ERROR_CODES.INVALID_PART, "Anchored targets are disabled by align.allowAnchoredTargets")
+    end
+
+    local targetOffset = options.targetAttachmentCFrame
+    local rigOffset = options.rigAttachmentCFrame or options.limbAttachmentCFrame
+    if targetOffset ~= nil and not isCFrame(targetOffset) then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "targetAttachmentCFrame must be a CFrame")
+    end
+    if rigOffset ~= nil and not isCFrame(rigOffset) then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "rigAttachmentCFrame must be a CFrame")
+    end
+
+    local modifyTargetProperties = options.modifyTargetProperties ~= false
+    if modifyTargetProperties then
+        if settings.targetProperties ~= nil and type(settings.targetProperties) ~= "table" then
+            return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "align.targetProperties must be a table")
+        end
+        for property, value in pairs(settings.targetProperties or {}) do
+            local expectedType = TARGET_PART_PROPERTIES[property]
+            if not expectedType or type(value) ~= expectedType then
+                return nil, makeError(ERROR_CODES.INVALID_ARGUMENT,
+                    "Unsupported target property or value: " .. tostring(property))
+            end
+        end
+    end
+
+    return {
+        slot = slot,
+        settings = settings,
+        mode = settings.mode,
+        targetOffset = targetOffset or IDENTITY,
+        rigOffset = rigOffset or IDENTITY,
+        modifyTargetProperties = modifyTargetProperties,
+        enabled = options.enabled ~= false,
+    }
+end
+
+function Engine:_CreateBindingResources(part, rigPart, prepared)
+    local slot = prepared.slot
+    local settings = prepared.settings
+    local mode = prepared.mode or settings.mode or "TwoAttachment"
+
+    local targetAttachment = Instance.new("Attachment")
+    targetAttachment.Name = "RPE_TargetAttachment_" .. slot
+    targetAttachment.CFrame = prepared.targetOffset
+    targetAttachment.Parent = part
+
+    local rigAttachment
+    if mode == "TwoAttachment" then
+        rigAttachment = Instance.new("Attachment")
+        rigAttachment.Name = "RPE_RigAttachment_" .. slot
+        rigAttachment.CFrame = prepared.rigOffset
+        rigAttachment.Parent = rigPart
+    end
+
+    local alignPosition = Instance.new("AlignPosition")
+    alignPosition.Name = "RPE_AlignPosition_" .. slot
+    alignPosition.Mode = mode == "OneAttachment"
+        and Enum.PositionAlignmentMode.OneAttachment
+        or Enum.PositionAlignmentMode.TwoAttachment
+    alignPosition.Attachment0 = targetAttachment
+    alignPosition.Attachment1 = rigAttachment
+    alignPosition.RigidityEnabled = settings.rigidityEnabled
+    alignPosition.ReactionForceEnabled = settings.reactionForceEnabled
+    alignPosition.ApplyAtCenterOfMass = settings.applyAtCenterOfMass
+    alignPosition.MaxForce = settings.maxForce
+    alignPosition.MaxVelocity = settings.maxVelocity
+    alignPosition.Responsiveness = settings.responsiveness
+    if mode == "OneAttachment" then
+        local initialGoal = rigPart.CFrame * prepared.rigOffset
+        alignPosition.Position = initialGoal.Position
+    end
+    alignPosition.Enabled = prepared.enabled
+    alignPosition.Parent = rigPart
+
+    local alignOrientation = Instance.new("AlignOrientation")
+    alignOrientation.Name = "RPE_AlignOrientation_" .. slot
+    alignOrientation.Mode = mode == "OneAttachment"
+        and Enum.OrientationAlignmentMode.OneAttachment
+        or Enum.OrientationAlignmentMode.TwoAttachment
+    alignOrientation.Attachment0 = targetAttachment
+    alignOrientation.Attachment1 = rigAttachment
+    alignOrientation.RigidityEnabled = settings.rigidityEnabled
+    alignOrientation.ReactionTorqueEnabled = settings.reactionTorqueEnabled
+    alignOrientation.MaxTorque = settings.maxTorque
+    alignOrientation.MaxAngularVelocity = settings.maxAngularVelocity
+    alignOrientation.Responsiveness = settings.responsiveness
+    if mode == "OneAttachment" then
+        local initialGoal = rigPart.CFrame * prepared.rigOffset
+        alignOrientation.CFrame = initialGoal.Rotation
+    end
+    alignOrientation.Enabled = prepared.enabled
+    alignOrientation.Parent = rigPart
+
+    self:_TrackConstraint(alignPosition)
+    self:_TrackConstraint(alignOrientation)
+
+    local attachments = { targetAttachment }
+    if rigAttachment then
+        table.insert(attachments, rigAttachment)
+    end
+    return {
+        mode = mode,
+        attachments = attachments,
+        targetAttachment = targetAttachment,
+        rigAttachment = rigAttachment,
+        alignPosition = alignPosition,
+        alignOrientation = alignOrientation,
+        constraints = { alignPosition, alignOrientation },
+    }
+end
+
+function Engine:_DestroyUnregisteredBindingResources(resources)
+    for _, constraint in ipairs(resources.constraints) do
+        self:_UntrackConstraint(constraint)
+        if constraint.Parent then
+            constraint:Destroy()
+        end
+    end
+    for _, attachment in ipairs(resources.attachments) do
+        if attachment.Parent then
+            attachment:Destroy()
+        end
+    end
+end
+
+function Engine:_ApplyBindingTargetProperties(part, prepared)
+    local originalProperties = {}
+    local targetProperties = {}
+    if not prepared.modifyTargetProperties then
+        return originalProperties, targetProperties
+    end
+
+    for property, value in pairs(prepared.settings.targetProperties or {}) do
+        originalProperties[property] = part[property]
+        targetProperties[property] = value
+    end
+
+    local applied = {}
+    for property, newValue in pairs(targetProperties) do
+        local ok, propertyError = pcall(function()
+            part[property] = newValue
+        end)
+        if not ok then
+            for appliedProperty in pairs(applied) do
+                pcall(function()
+                    part[appliedProperty] = originalProperties[appliedProperty]
+                end)
+            end
+            return nil, nil, makeError(ERROR_CODES.INVALID_PART,
+                "Could not set target property " .. property .. ": " .. tostring(propertyError))
+        end
+        applied[property] = true
+    end
+    return originalProperties, targetProperties
+end
+
+function Engine:_WatchBindingResources(part, binding)
+    binding.destroyConnection = self:_Connect(part.Destroying, function()
+        -- Destroying fires while the object is being removed. Do not write its
+        -- saved properties back to an object whose lifetime is ending.
+        self:_DetachBinding(part, false)
+    end)
+    binding.ancestryConnection = self:_Connect(part.AncestryChanged, function(_, parent)
+        if parent == nil then
+            task.defer(function()
+                if self._bindings[part] == binding and part.Parent == nil then
+                    self:_DetachBinding(part, true)
+                end
+            end)
+        end
+    end)
+
+    self:_WatchBindingOwnedResources(part, binding)
+end
+
+function Engine:_WatchBindingOwnedResources(part, binding)
+    for _, connection in ipairs(binding.resourceConnections or {}) do
+        self:_Disconnect(connection)
+    end
+    binding.resourceConnections = {}
+
+    local function handleOwnedResourceDestroyed()
+        task.defer(function()
+            if self._bindings[part] == binding then
+                self:_DetachBinding(part, true)
+            end
+        end)
+    end
+    for _, resource in ipairs(binding.constraints) do
+        table.insert(binding.resourceConnections,
+            self:_Connect(resource.Destroying, handleOwnedResourceDestroyed))
+    end
+    for _, resource in ipairs(binding.attachments) do
+        table.insert(binding.resourceConnections,
+            self:_Connect(resource.Destroying, handleOwnedResourceDestroyed))
+    end
+end
+
+function Engine:AttachPart(part, options)
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+
+    local prepared, validationError = self:_ValidatePartBinding(part, options)
+    if not prepared then
+        return false, validationError
+    end
+
+    local ready, rigError = self:_EnsureAllParts()
+    if not ready then
+        return false, rigError
+    end
+    local rigPart = self:_GetRigPartForSlot(prepared.slot)
+    if not rigPart or not rigPart.Parent then
+        return fail(ERROR_CODES.INVALID_RIG, "FakeRig slot could not be created: " .. prepared.slot)
+    end
+
+    local resources = self:_CreateBindingResources(part, rigPart, prepared)
+    local originalProperties, targetProperties, propertyError = self:_ApplyBindingTargetProperties(part, prepared)
+    if not originalProperties then
+        self:_DestroyUnregisteredBindingResources(resources)
+        return false, propertyError
+    end
+
+    local savedSettings = copyMap(prepared.settings)
+    savedSettings.targetProperties = copyMap(prepared.settings.targetProperties or {})
+    local binding = {
+        part = part,
+        slot = prepared.slot,
+        rigPart = rigPart,
+        mode = resources.mode,
+        attachments = resources.attachments,
+        targetOffset = prepared.targetOffset,
+        rigOffset = prepared.rigOffset,
+        targetAttachment = resources.targetAttachment,
+        rigAttachment = resources.rigAttachment,
+        alignPosition = resources.alignPosition,
+        alignOrientation = resources.alignOrientation,
+        constraints = resources.constraints,
+        originalProperties = originalProperties,
+        targetProperties = targetProperties,
+        settings = savedSettings,
+        modifyTargetProperties = prepared.modifyTargetProperties,
+        enabled = prepared.enabled,
+    }
+
+    self._bindings[part] = binding
+    self._bindingsBySlot[prepared.slot] = binding
+    self:_WatchBindingResources(part, binding)
+
+    self:_SetStatus("Attached " .. part.Name .. " to FakeRig." .. prepared.slot)
+    return true, self:GetPartBinding(part)
+end
+
+function Engine:AttachParts(parts, options)
+    if type(parts) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "AttachParts expects an array of BasePart Instances")
+    end
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    if options.byPart ~= nil and type(options.byPart) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options.byPart must be a table")
+    end
+    if options.slotByPart ~= nil and type(options.slotByPart) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options.slotByPart must be a table")
+    end
+    if options.atomic ~= nil and type(options.atomic) ~= "boolean" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options.atomic must be a boolean")
+    end
+
+    local commonOptions = copyMap(options)
+    commonOptions.byPart = nil
+    commonOptions.slotByPart = nil
+    commonOptions.atomic = nil
+
+    local results = {}
+    local attached = {}
+    local allOk = true
+    for index, part in ipairs(parts) do
+        local itemOptions = copyMap(commonOptions)
+        local specific = options.byPart and options.byPart[part]
+        if specific ~= nil then
+            if type(specific) ~= "table" then
+                local errorValue = makeError(ERROR_CODES.INVALID_ARGUMENT,
+                    "options.byPart entries must be option tables")
+                results[index] = { part = part, ok = false, result = errorValue }
+                allOk = false
+                if options.atomic then
+                    for _, addedPart in ipairs(attached) do
+                        self:DetachPart(addedPart)
+                    end
+                    break
+                end
+                continue
+            end
+            for key, value in pairs(specific) do
+                itemOptions[key] = value
+            end
+        end
+        if options.slotByPart and options.slotByPart[part] then
+            itemOptions.slot = options.slotByPart[part]
+        end
+
+        local ok, result = self:AttachPart(part, itemOptions)
+        results[index] = { part = part, ok = ok, result = result }
+        if ok then
+            table.insert(attached, part)
+        else
+            allOk = false
+            if options.atomic then
+                for _, addedPart in ipairs(attached) do
+                    self:DetachPart(addedPart)
+                end
+                break
+            end
+        end
+    end
+    return allOk, results
+end
+
+function Engine:DetachPart(part)
+    if not isBasePart(part) then
+        return fail(ERROR_CODES.INVALID_PART, "DetachPart expects a BasePart Instance")
+    end
+    if not self._bindings[part] then
+        return fail(ERROR_CODES.NOT_ATTACHED, "This BasePart is not registered")
+    end
+    self:_DetachBinding(part, true)
+    return true
+end
+
+function Engine:DetachAllParts()
+    local parts = {}
+    for part in pairs(self._bindings) do
+        table.insert(parts, part)
+    end
+    for _, part in ipairs(parts) do
+        self:_DetachBinding(part, true)
+    end
+    return true, #parts
+end
+
+function Engine:GetAttachedParts()
+    local parts = {}
+    for part in pairs(self._bindings) do
+        if part.Parent then
+            table.insert(parts, part)
+        end
+    end
+    table.sort(parts, function(a, b)
+        return a:GetFullName() < b:GetFullName()
+    end)
+    return parts
+end
+
+function Engine:GetPartBinding(part)
+    local binding = self._bindings[part]
+    if not binding then
+        return nil
+    end
+    return {
+        part = binding.part,
+        slot = binding.slot,
+        rigPart = binding.rigPart,
+        targetAttachment = binding.targetAttachment,
+        rigAttachment = binding.rigAttachment,
+        alignPosition = binding.alignPosition,
+        alignOrientation = binding.alignOrientation,
+        enabled = binding.enabled,
+        mode = binding.mode,
+        state = (not binding.part.Parent or not binding.rigPart.Parent
+            or not binding.alignPosition.Parent or not binding.alignOrientation.Parent)
+            and "degraded" or (binding.enabled and "active" or "disabled"),
+        targetOffset = binding.targetOffset,
+        rigOffset = binding.rigOffset,
+        attachmentCount = #binding.attachments,
+        targetProperties = copyMap(binding.targetProperties),
+    }
+end
+
+function Engine:GetActiveConstraints()
+    local result = {}
+    for constraint in pairs(self._constraints) do
+        if constraint.Parent and constraint.Enabled then
+            table.insert(result, constraint)
+        end
+    end
+    return result
+end
+
+-- OneAttachment goals are world-space targets. Position is a Vector3 while
+-- AlignOrientation.CFrame contributes orientation only in OneAttachment mode.
+-- The rigPart frame is cached once per frame for every binding using that part.
+function Engine:_UpdateBindingGoals()
+    local rigFrames = {}
+    local staleParts = nil
+
+    for part, binding in pairs(self._bindings) do
+        if not part.Parent or not binding.rigPart or not binding.rigPart.Parent
+            or not binding.alignPosition.Parent or not binding.alignOrientation.Parent
+            or not binding.targetAttachment.Parent then
+            staleParts = staleParts or {}
+            table.insert(staleParts, part)
+            continue
+        end
+
+        if binding.enabled and binding.mode == "OneAttachment" then
+            local rigPart = binding.rigPart
+            local rigFrame = rigFrames[rigPart]
+            if not rigFrame then
+                rigFrame = rigPart.CFrame
+                rigFrames[rigPart] = rigFrame
+            end
+            local goal = rigFrame * binding.rigOffset
+            binding.alignPosition.Position = goal.Position
+            binding.alignOrientation.CFrame = goal.Rotation
+        end
+    end
+
+    if staleParts then
+        for _, part in ipairs(staleParts) do
+            self:_DetachBinding(part, part.Parent ~= nil)
+        end
+    end
+end
+
+-- Rebuilds the owned constraint set synchronously. Existing bindings remain
+-- registered in the same slot and retain their target-property snapshots.
+function Engine:SetAlignMode(mode)
+    if mode ~= "TwoAttachment" and mode ~= "OneAttachment" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT,
+            "mode must be 'TwoAttachment' or 'OneAttachment'")
+    end
+    if self.config.align.mode == mode then
+        return true, mode
+    end
+
+    local staged = {}
+    for part, binding in pairs(self._bindings) do
+        if not part.Parent or not binding.rigPart or not binding.rigPart.Parent then
+            for _, item in ipairs(staged) do
+                self:_DestroyUnregisteredBindingResources(item.resources)
+            end
+            return fail(ERROR_CODES.RESOURCE_DESTROYED,
+                "Cannot change align mode while a binding resource is missing")
+        end
+        local settings = copyMap(binding.settings)
+        settings.mode = mode
+        local resources = self:_CreateBindingResources(part, binding.rigPart, {
+            slot = binding.slot,
+            settings = settings,
+            mode = mode,
+            targetOffset = binding.targetOffset,
+            rigOffset = binding.rigOffset,
+            enabled = binding.enabled,
+        })
+        table.insert(staged, { part = part, binding = binding, resources = resources, settings = settings })
+    end
+
+    self.config.align.mode = mode
+    for _, item in ipairs(staged) do
+        local binding = item.binding
+        for _, connection in ipairs(binding.resourceConnections or {}) do
+            self:_Disconnect(connection)
+        end
+        for _, constraint in ipairs(binding.constraints) do
+            self:_UntrackConstraint(constraint)
+            if constraint.Parent then constraint:Destroy() end
+        end
+        for _, attachment in ipairs(binding.attachments) do
+            if attachment.Parent then attachment:Destroy() end
+        end
+
+        local resources = item.resources
+        binding.mode = mode
+        binding.settings = item.settings
+        binding.attachments = resources.attachments
+        binding.targetAttachment = resources.targetAttachment
+        binding.rigAttachment = resources.rigAttachment
+        binding.alignPosition = resources.alignPosition
+        binding.alignOrientation = resources.alignOrientation
+        binding.constraints = resources.constraints
+        self:_WatchBindingOwnedResources(item.part, binding)
+    end
+
+    self:_SetStatus("Alignment mode changed to " .. mode)
+    return true, mode
+end
+
+function Engine:GetAlignMode()
+    return self.config.align.mode
+end
+
+function Engine:SetBindingEnabled(part, enabled)
+    if not isBasePart(part) then
+        return fail(ERROR_CODES.INVALID_PART, "SetBindingEnabled expects a BasePart Instance")
+    end
+    if type(enabled) ~= "boolean" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "enabled must be a boolean")
+    end
+    local binding = self._bindings[part]
+    if not binding then
+        return fail(ERROR_CODES.NOT_ATTACHED, "This BasePart is not registered")
+    end
+    if not binding.alignPosition.Parent or not binding.alignOrientation.Parent then
+        return fail(ERROR_CODES.RESOURCE_DESTROYED, "One or more alignment constraints were destroyed")
+    end
+    binding.enabled = enabled
+    binding.alignPosition.Enabled = enabled
+    binding.alignOrientation.Enabled = enabled
+    if enabled and binding.mode == "OneAttachment" then
+        local goal = binding.rigPart.CFrame * binding.rigOffset
+        binding.alignPosition.Position = goal.Position
+        binding.alignOrientation.CFrame = goal.Rotation
+    end
+    return true
+end
+
+function Engine:Detach(partOrSlot)
+    if isBasePart(partOrSlot) then
+        return self:DetachPart(partOrSlot)
+    end
+    local slot = SLOT_ALIASES[partOrSlot] or partOrSlot
+    local binding = self._bindingsBySlot[slot]
+    if not binding then
+        return fail(ERROR_CODES.NOT_ATTACHED, "No binding occupies FakeRig slot " .. tostring(partOrSlot))
+    end
+    return self:DetachPart(binding.part)
+end
+
+function Engine:DetachAll()
+    return self:DetachAllParts()
+end
+
+function Engine:Attach(slot, target, targetAttachmentCFrame, rigAttachmentCFrame, overrides)
+    local normalized = self:_NormalizeSlot(slot)
+    if not normalized then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Unknown FakeRig slot: " .. tostring(slot))
+    end
+    if not isBasePart(target) then
+        return fail(ERROR_CODES.INVALID_PART, "Attach expects a BasePart target")
+    end
+    if type(overrides) ~= "table" and overrides ~= nil then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "align overrides must be a table")
+    end
+    if targetAttachmentCFrame ~= nil and not isCFrame(targetAttachmentCFrame) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "targetAttachmentCFrame must be a CFrame")
+    end
+    if rigAttachmentCFrame ~= nil and not isCFrame(rigAttachmentCFrame) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "rigAttachmentCFrame must be a CFrame")
+    end
+    if not self:IsReady() then
+        return fail(ERROR_CODES.ENGINE_NOT_RUNNING, "Call :Start() before attaching parts")
+    end
+    if not target.Parent or (self._character and target:IsDescendantOf(self._character))
+        or (self._rig and target:IsDescendantOf(self._rig)) then
+        return fail(ERROR_CODES.INVALID_PART, "Target must be a live BasePart outside this FakeRig and character")
+    end
+    if target.Transparency >= 1 and self.config.align.rejectFullyTransparent then
+        return fail(ERROR_CODES.INVALID_PART, "Fully transparent BaseParts are not selectable targets")
+    end
+
+    local settings, settingsError = self:_ResolveAlignSettings({ align = overrides or {} })
+    if not settings then
+        return false, settingsError
+    end
+    if target.Anchored and not settings.allowAnchoredTargets then
+        return fail(ERROR_CODES.INVALID_PART, "Anchored targets are disabled by align.allowAnchoredTargets")
+    end
+
+    local oldBinding = self._bindingsBySlot[normalized]
+    local currentBinding = self._bindings[target]
+    if currentBinding and currentBinding ~= oldBinding then
+        return fail(ERROR_CODES.ALREADY_ATTACHED, "This BasePart is already registered in another FakeRig slot")
+    end
+    if oldBinding and oldBinding.part == target then
+        return true, self:GetPartBinding(target)
+    end
+
+    local oldOptions
+    if oldBinding then
+        oldOptions = {
+            slot = normalized,
+            targetAttachmentCFrame = oldBinding.targetOffset,
+            rigAttachmentCFrame = oldBinding.rigOffset,
+            align = copyMap(oldBinding.settings or settings),
+            modifyTargetProperties = oldBinding.modifyTargetProperties,
+            enabled = oldBinding.enabled,
+        }
+        self:DetachPart(oldBinding.part)
+    end
+
+    local ok, result = self:AttachPart(target, {
+        slot = normalized,
+        targetAttachmentCFrame = targetAttachmentCFrame,
+        rigAttachmentCFrame = rigAttachmentCFrame,
+        align = overrides,
+    })
+    if not ok and oldBinding and oldBinding.part.Parent and not self._bindingsBySlot[normalized] then
+        self:AttachPart(oldBinding.part, oldOptions)
+    end
+    return ok, result
+end
+
+function Engine:AttachByName(slot, targetName, recursive)
+    if type(targetName) ~= "string" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "targetName must be a string")
+    end
+    local target = workspace:FindFirstChild(targetName, recursive == true)
+    if not isBasePart(target) then
+        return fail(ERROR_CODES.INVALID_PART, "Workspace BasePart was not found: " .. targetName)
+    end
+    return self:Attach(slot, target)
+end
+
+function Engine:AttachToMouseTarget(slot, options)
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    local target = options.target or self:PickPartFromMouse(options.maxDistance)
+    if not isBasePart(target) then
+        return fail(ERROR_CODES.INVALID_PART, "No selectable BasePart was found under the mouse cursor")
+    end
+    return self:Attach(slot, target,
+        options.targetAttachmentCFrame,
+        options.rigAttachmentCFrame or options.limbAttachmentCFrame,
+        options.align)
+end
+
+function Engine:AttachMany(mapping, options)
+    if type(mapping) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "AttachMany expects a slot-to-BasePart table")
+    end
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    local results = {}
+    local allOk = true
+    for slot, target in pairs(mapping) do
+        local itemOptions = options
+        local ok, result = self:Attach(slot, target,
+            itemOptions.targetAttachmentCFrame,
+            itemOptions.rigAttachmentCFrame or itemOptions.limbAttachmentCFrame,
+            itemOptions.align)
+        results[slot] = { ok = ok, result = result }
+        if not ok then
+            allOk = false
+        end
+    end
+    return allOk, results
+end
+
+function Engine:SetAlignOffsets(slot, targetOffset, rigOffset)
+    local normalized = SLOT_ALIASES[slot] or slot
+    local binding = self._bindingsBySlot[normalized]
+    if not binding then
+        return fail(ERROR_CODES.NOT_ATTACHED, "No binding occupies FakeRig slot " .. tostring(slot))
+    end
+    if targetOffset ~= nil and not isCFrame(targetOffset) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "targetOffset must be a CFrame")
+    end
+    if rigOffset ~= nil and not isCFrame(rigOffset) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "rigOffset must be a CFrame")
+    end
+    if targetOffset then binding.targetAttachment.CFrame = targetOffset end
+    if rigOffset then binding.rigAttachment.CFrame = rigOffset end
+    return true, self:GetPartBinding(binding.part)
+end
+
+function Engine:SetAlignProperties(slot, properties)
+    local normalized = SLOT_ALIASES[slot] or slot
+    local binding = self._bindingsBySlot[normalized]
+    if not binding then
+        return fail(ERROR_CODES.NOT_ATTACHED, "No binding occupies FakeRig slot " .. tostring(slot))
+    end
+    if type(properties) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "properties must be a table")
+    end
+
+    local propertyTypes = {
+        Enabled = "boolean", RigidityEnabled = "boolean", ReactionForceEnabled = "boolean",
+        ReactionTorqueEnabled = "boolean", ApplyAtCenterOfMass = "boolean",
+        MaxForce = "number", MaxVelocity = "number", MaxTorque = "number",
+        MaxAngularVelocity = "number", Responsiveness = "number",
+    }
+    for property, value in pairs(properties) do
+        local expectedType = propertyTypes[property]
+        if not expectedType then
+            return fail(ERROR_CODES.INVALID_ARGUMENT, "Unsupported alignment property: " .. tostring(property))
+        end
+        if expectedType == "boolean" and type(value) ~= "boolean" then
+            return fail(ERROR_CODES.INVALID_ARGUMENT, property .. " must be a boolean")
+        end
+        if expectedType == "number" and not validNonNegativeNumber(value) then
+            return fail(ERROR_CODES.INVALID_ARGUMENT, property .. " must be a non-negative number")
+        end
+    end
+
+    local positionProperties = {
+        Enabled = true, RigidityEnabled = true, ReactionForceEnabled = true,
+        ApplyAtCenterOfMass = true, MaxForce = true, MaxVelocity = true,
+        Responsiveness = true,
+    }
+    local orientationProperties = {
+        Enabled = true, RigidityEnabled = true, ReactionTorqueEnabled = true,
+        MaxTorque = true, MaxAngularVelocity = true, Responsiveness = true,
+    }
+
+    for property, value in pairs(properties) do
+        local assigned = false
+        if positionProperties[property] then
+            binding.alignPosition[property] = value
+            assigned = true
+        end
+        if orientationProperties[property] then
+            binding.alignOrientation[property] = value
+            assigned = true
+        end
+        assert(assigned, "Validated alignment property has no target")
+    end
+
+    binding.enabled = binding.alignPosition.Enabled and binding.alignOrientation.Enabled
+    return true, self:GetPartBinding(binding.part)
+end
+
+function Engine:GetAttachedTargets()
+    local targets = {}
+    for slot, binding in pairs(self._bindingsBySlot) do
+        if binding.part.Parent then
+            targets[slot] = binding.part
+        end
+    end
+    return targets
+end
+
+-- Tool picker --------------------------------------------------------------
+
+local function rayPartDistance(origin, direction, part, maxDistance)
+    local frame = part.CFrame
+    local localOrigin = frame:PointToObjectSpace(origin)
+    local localDirection = frame:VectorToObjectSpace(direction)
+    local half = part.Size * 0.5
+    local tMin, tMax = -math.huge, math.huge
+    local axes = {
+        { localOrigin.X, localDirection.X, half.X },
+        { localOrigin.Y, localDirection.Y, half.Y },
+        { localOrigin.Z, localDirection.Z, half.Z },
+    }
+
+    for _, axis in ipairs(axes) do
+        local originAxis, directionAxis, halfAxis = axis[1], axis[2], axis[3]
+        if math.abs(directionAxis) < 1e-8 then
+            if originAxis < -halfAxis or originAxis > halfAxis then
+                return nil
+            end
+        else
+            local near = (-halfAxis - originAxis) / directionAxis
+            local far = (halfAxis - originAxis) / directionAxis
+            if near > far then
+                near, far = far, near
+            end
+            tMin = math.max(tMin, near)
+            tMax = math.min(tMax, far)
+            if tMin > tMax then
+                return nil
+            end
+        end
+    end
+
+    if tMax < 0 then
+        return nil
+    end
+    local distance = tMin >= 0 and tMin or tMax
+    return distance <= maxDistance and distance or nil
+end
+
+function Engine:PickPartFromMouse(maxDistance)
+    local mouse = localPlayer:GetMouse()
+    local function selectable(part)
+        return isBasePart(part)
+            and part.Parent ~= nil
+            and part:IsDescendantOf(workspace)
+            and not (self._character and part:IsDescendantOf(self._character))
+            and not (self._rig and part:IsDescendantOf(self._rig))
+            and part.Transparency < 1
+    end
+
+    local selected = mouse.Target
+    if selectable(selected) then
+        return selected
+    end
+
+    local unitRay = mouse.UnitRay
+    if not unitRay or unitRay.Direction.Magnitude < 1e-6 then
+        return nil
+    end
+    local direction = unitRay.Direction.Unit
+    local distanceLimit = math.clamp(tonumber(maxDistance) or 512, 1, 2048)
+
+    -- Use Roblox's raycast first. If it misses or hits a filtered part, retain
+    -- the original engine's OBB fallback so CanQuery=false parts can still be
+    -- selected by the no-GUI Tool picker. This scan runs only on activation.
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { self._character, self._rig }
+    params.IgnoreWater = true
+    local hit = workspace:Raycast(unitRay.Origin, direction * distanceLimit, params)
+    if hit and selectable(hit.Instance) then
+        return hit.Instance
+    end
+
+    local nearest, nearestDistance = nil, distanceLimit
+    for _, descendant in ipairs(workspace:GetDescendants()) do
+        if selectable(descendant) then
+            local distance = rayPartDistance(unitRay.Origin, direction, descendant, nearestDistance)
+            if distance and distance < nearestDistance then
+                nearest = descendant
+                nearestDistance = distance
+            end
+        end
+    end
+    return nearest
+end
+
+function Engine:RemoveSelectionTools()
+    for _, connection in ipairs(self._toolConnections) do
+        self:_Disconnect(connection)
+    end
+    table.clear(self._toolConnections)
+
+    for _, tool in ipairs(self._tools) do
+        if tool.Parent then
+            tool:Destroy()
+        end
+    end
+    table.clear(self._tools)
+
+    return true
+end
+
+function Engine:CreateSelectionTools()
+    if not self.config.tools.enabled then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Selection tools are disabled in config")
+    end
+    if not self:IsReady() then
+        return fail(ERROR_CODES.ENGINE_NOT_RUNNING, "Call :Start() before creating selection tools")
+    end
+
+    if type(self.config.tools.names) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "tools.names must be an array")
+    end
+    if type(self.config.tools.tooltipPrefix) ~= "string" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "tools.tooltipPrefix must be a string")
+    end
+    self:RemoveSelectionTools()
+    local backpack = self.config.tools.parentToBackpack and localPlayer:FindFirstChildOfClass("Backpack") or nil
+    local container = backpack or self._character
+
+    for _, slotName in ipairs(self.config.tools.names) do
+        local slot = self:_NormalizeSlot(slotName)
+        if slot then
+            local tool = Instance.new("Tool")
+            tool.Name = slotName
+            tool.ToolTip = self.config.tools.tooltipPrefix .. slotName
+            tool.RequiresHandle = false
+            tool.CanBeDropped = false
+            tool:SetAttribute("RPESelectionTool", true)
+            tool:SetAttribute("RPEPartSlot", slot)
+            tool.Parent = container
+
+            local connection = self:_Connect(tool.Activated, function()
+                if not self:IsReady() then
+                    return
+                end
+                local target = self:PickPartFromMouse()
+                if not target then
+                    self:_SetStatus("No valid BasePart under cursor for " .. slot)
+                    return
+                end
+                local ok, result = self:Attach(slot, target)
+                if not ok then
+                    self:_SetStatus("Attach " .. slot .. " failed: " .. tostring(result.message))
+                end
+            end)
+            table.insert(self._toolConnections, connection)
+            table.insert(self._tools, tool)
+        end
+    end
+
+    self:_SetStatus("Created " .. tostring(#self._tools) .. " selection tools")
+    return true, #self._tools
+end
+
+-- Motor Controller / Blend Controller -------------------------------------
+
+function Engine:_ResolveMotorName(nameOrMotor)
+    if typeof(nameOrMotor) == "Instance" and nameOrMotor:IsA("Motor6D") then
+        for name, motor in pairs(self._motors) do
+            if motor == nameOrMotor then
+                return name
             end
         end
         return nil
     end
+    if type(nameOrMotor) ~= "string" then
+        return nil
+    end
+    return MOTOR_ALIASES[nameOrMotor] or nameOrMotor
+end
 
-    ------------------------------------------------------------------------
-    -- ATTACHMENT STATE / CLEANUP
-    ------------------------------------------------------------------------
-    local function ensureAttachState(partName)
-        if not Engine.states[partName] then
-            Engine.states[partName] = {
-                targetPart = nil,
-                alignPos = nil,
-                alignOri = nil,
-                attachments = {},
-                originalProperties = nil,
-                limbAttachment = nil,
-            }
+function Engine:GetMotor(nameOrMotor)
+    local name = self:_ResolveMotorName(nameOrMotor)
+    return name and self._motors[name] or nil
+end
+
+function Engine:GetMotors()
+    return copyMap(self._motors)
+end
+
+function Engine:GetMotorNames()
+    local result = {}
+    for _, name in ipairs(MOTOR_ORDER) do
+        if self._motors[name] then
+            table.insert(result, name)
         end
-        return Engine.states[partName]
+    end
+    return result
+end
+
+function Engine:GetMotorPose(nameOrMotor)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor then
+        return nil, makeError(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found: " .. tostring(nameOrMotor))
+    end
+    return {
+        Name = motor.Name,
+        Transform = motor.Transform,
+        C0 = motor.C0,
+        C1 = motor.C1,
+        Enabled = motor.Enabled,
+    }
+end
+
+function Engine:GetMotorWorldCFrame(nameOrMotor)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor or not motor.Part0 or not motor.Part1 then
+        return nil, makeError(ERROR_CODES.MISSING_MOTOR, "Motor6D or one of its connected parts is missing")
+    end
+    -- Motor6D equation: Part1 = Part0 * C0 * Transform * inverse(C1).
+    return motor.Part0.CFrame * motor.C0 * motor.Transform * motor.C1:Inverse()
+end
+
+function Engine:SetMotorWorldCFrame(nameOrMotor, worldCFrame, options)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor or not motor.Part0 or not motor.Part1 then
+        return fail(ERROR_CODES.MISSING_MOTOR, "Motor6D or one of its connected parts is missing")
+    end
+    if not isCFrame(worldCFrame) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "worldCFrame must be a CFrame")
+    end
+    local transform = motor.C0:Inverse()
+        * motor.Part0.CFrame:ToObjectSpace(worldCFrame)
+        * motor.C1
+    return self:SetMotorTransform(nameOrMotor, transform, options)
+end
+
+function Engine:GetMotorAngles(nameOrMotor, degrees)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor then
+        return nil, makeError(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found: " .. tostring(nameOrMotor))
+    end
+    local x, y, z = motor.Transform:ToOrientation()
+    if degrees ~= false then
+        return math.deg(x), math.deg(y), math.deg(z)
+    end
+    return x, y, z
+end
+
+local VALID_MOTOR_MODES = {
+    override = true,
+    add = true,
+    pre = true,
+    replace = true,
+}
+
+local function resolveEasingStyle(value, fallback)
+    if typeof(value) == "EnumItem" and value.EnumType == Enum.EasingStyle then
+        return value
+    end
+    if type(value) == "string" and Enum.EasingStyle[value] then
+        return Enum.EasingStyle[value]
+    end
+    return fallback or Enum.EasingStyle.Quad
+end
+
+local function resolveEasingDirection(value, fallback)
+    if typeof(value) == "EnumItem" and value.EnumType == Enum.EasingDirection then
+        return value
+    end
+    if type(value) == "string" and Enum.EasingDirection[value] then
+        return Enum.EasingDirection[value]
+    end
+    return fallback or Enum.EasingDirection.Out
+end
+
+local function easeAlpha(alpha, style, direction)
+    return TweenService:GetValue(math.clamp(alpha, 0, 1), style, direction)
+end
+
+function Engine:_SortLayers()
+    local ordered = {}
+    for _, layer in pairs(self._layers) do
+        if layer.enabled ~= false then
+            table.insert(ordered, layer)
+        end
+    end
+    table.sort(ordered, function(a, b)
+        if a.priority == b.priority then
+            return a.order < b.order
+        end
+        return a.priority < b.priority
+    end)
+    self._orderedLayers = ordered
+end
+
+function Engine:_GetOrCreateLayer(name, options)
+    options = options or {}
+    local layer = self._layers[name]
+    if layer then
+        if options.priority ~= nil then
+            layer.priority = tonumber(options.priority) or layer.priority
+            self:_SortLayers()
+        end
+        if options.mode ~= nil then
+            layer.mode = options.mode
+        end
+        if options.weight ~= nil then
+            layer.weight = math.clamp(tonumber(options.weight) or layer.weight, 0, 1)
+            layer.targetWeight = layer.weight
+            layer.weightTween = nil
+        end
+        return layer
     end
 
-    function Engine:Detach(partName)
-        local state = self.states[partName]
-        if not state then return false end
+    self._layerOrder += 1
+    layer = {
+        name = name,
+        priority = tonumber(options.priority) or 50,
+        order = self._layerOrder,
+        mode = options.mode or "override",
+        weight = math.clamp(tonumber(options.weight) or 1, 0, 1),
+        targetWeight = math.clamp(tonumber(options.weight) or 1, 0, 1),
+        enabled = options.enabled ~= false,
+        source = options.source or "manual",
+        transforms = {},
+        transitions = {},
+        motorWeights = {},
+        weightTween = nil,
+    }
+    self._layers[name] = layer
+    self:_SortLayers()
+    return layer
+end
 
-        safeDestroy(state.alignPos)
-        safeDestroy(state.alignOri)
-        for _, attachment in ipairs(state.attachments or {}) do
-            safeDestroy(attachment)
-        end
-
-        local target = state.targetPart
-        local original = state.originalProperties
-        if target and target.Parent and original then
-            pcall(function()
-                target.Anchored = original.Anchored
-                target.Massless = original.Massless
-                target.CanCollide = original.CanCollide
-            end)
-        end
-
-        state.targetPart = nil
-        state.alignPos = nil
-        state.alignOri = nil
-        state.attachments = {}
-        state.originalProperties = nil
-        state.limbAttachment = nil
-        return true
+function Engine:CreateLayer(name, options)
+    if type(name) ~= "string" or name == "" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Layer name must be a non-empty string")
     end
-
-    function Engine:DetachAll()
-        for _, partName in ipairs(ALL_PART_NAMES) do
-            self:Detach(partName)
-        end
-        return true
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Layer options must be a table")
     end
-
-    ------------------------------------------------------------------------
-    -- FAKE RIG CREATION
-    ------------------------------------------------------------------------
-    local function getNeutralRootToTorsoOffset(rootPart)
-        if config.rig.rootToTorsoOffset then
-            return config.rig.rootToTorsoOffset
-        end
-
-        local rootJoint = getMotorByName(character, "RootJoint")
-        if rootJoint and rootJoint.Part0 == rootPart then
-            -- Use the neutral bind frames, never a currently animated pose.
-            return rootJoint.C0 * rootJoint.C1:Inverse()
-        end
-
-        local torso = character and character:FindFirstChild("Torso")
-        if torso and torso:IsA("BasePart") then
-            return rootPart.CFrame:ToObjectSpace(torso.CFrame)
-        end
-        return CFrame.new(0, 1, 0)
+    if options.mode and not VALID_MOTOR_MODES[options.mode] then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Invalid layer mode: " .. tostring(options.mode))
     end
-
-    local function makeRigPart(name, size, frame, parent, transparency)
-        local part = Instance.new("Part")
-        part.Name = name
-        part.Size = size
-        part.CFrame = frame
-        part.Transparency = transparency
-        part.LocalTransparencyModifier = transparency
-        part.CanCollide = false
-        part.CanTouch = false
-        part.CanQuery = false
-        part.Massless = true
-        part.CastShadow = false
-        part.TopSurface = Enum.SurfaceType.Smooth
-        part.BottomSurface = Enum.SurfaceType.Smooth
-        part.Material = Enum.Material.SmoothPlastic
-        part.Parent = parent
-        return part
+    if options.weight ~= nil and (not validNonNegativeNumber(options.weight) or options.weight > 1) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "weight must be between 0 and 1")
     end
-
-    function Engine:EnsureRig()
-        local valid, validationError = validateR6Character(character)
-        if not valid then return nil, validationError end
-
-        if self.rig and self.rig.Parent and self.fakeRootPart and self.fakeRootPart.Parent
-            and self.fakeTorso and self.fakeTorso.Parent then
-            self.parts.Torso = self.fakeTorso
-            ensureAttachState("Torso")
-            return self.rig
-        end
-
-        local playerRoot = getRootPart()
-        if not playerRoot then
-            return nil, "HumanoidRootPart не найден"
-        end
-
-        safeDestroy(self.rig)
-        safeDestroy(self.torsoWeld)
-
-        local rootToTorso = getNeutralRootToTorsoOffset(playerRoot)
-        local parent = config.rig.parentToCharacter and character or workspace
-
-        local rig = Instance.new("Model")
-        rig.Name = config.rig.name
-        rig.Parent = parent
-
-        local fakeRoot = makeRigPart(
-            "HumanoidRootPart", config.rig.rootSize,
-            playerRoot.CFrame, rig, config.rig.invisibleTransparency
-        )
-        local fakeTorso = makeRigPart(
-            "Torso", config.rig.torsoSize,
-            playerRoot.CFrame * rootToTorso, rig, config.rig.invisibleTransparency
-        )
-
-        local rootWeld = Instance.new("Weld")
-        rootWeld.Name = "FakeRootWeld"
-        rootWeld.Part0 = playerRoot
-        rootWeld.Part1 = fakeRoot
-        rootWeld.C0 = CFrame.identity
-        rootWeld.C1 = CFrame.identity
-        rootWeld.Parent = playerRoot
-
-        local rootMotor = Instance.new("Motor6D")
-        rootMotor.Name = "RootJoint"
-        rootMotor.Part0 = fakeRoot
-        rootMotor.Part1 = fakeTorso
-        rootMotor.C0 = rootToTorso
-        rootMotor.C1 = CFrame.identity
-        rootMotor.Parent = fakeRoot
-
-        local controller = Instance.new("AnimationController")
-        controller.Name = "AnimationController"
-        controller.Parent = rig
-
-        local animator = Instance.new("Animator")
-        animator.Name = "Animator"
-        animator.Parent = controller
-
-        self.rig = rig
-        self.fakeRootPart = fakeRoot
-        self.fakeTorso = fakeTorso
-        self.torsoWeld = rootWeld
-        self.animationController = controller
-        self.animator = animator
-        self.motors.RootJoint = rootMotor
-        self.parts.Torso = fakeTorso
-        ensureAttachState("Torso")
-
-        return rig
+    if options.priority ~= nil and not isFiniteNumber(options.priority) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "priority must be a finite number")
     end
-
-    local function getFakeLimbColor(side)
-        if config.rig.limbColorFromBodyColors then
-            local bodyColors = character and character:FindFirstChildOfClass("BodyColors")
-            if bodyColors then
-                local ok, color = pcall(function()
-                    return side == "Left" and bodyColors.LeftArmColor3 or bodyColors.RightArmColor3
-                end)
-                if ok and typeof(color) == "Color3" then return color end
-            end
-        end
-
-        local head = character and character:FindFirstChild("Head")
-        if head and head:IsA("BasePart") then return head.Color end
-        return config.rig.fallbackColor
+    if self._layers[name] then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "A layer named " .. name .. " already exists")
     end
+    local layer = self:_GetOrCreateLayer(name, options)
+    return true, { name = layer.name, priority = layer.priority, weight = layer.weight, mode = layer.mode }
+end
 
-    function Engine:EnsureLimb(limbName)
-        if not table.find(LIMB_NAMES, limbName) then
-            return nil, "Неизвестная конечность: " .. tostring(limbName)
-        end
-
-        local rig, rigError = self:EnsureRig()
-        if not rig then return nil, rigError end
-
-        local jointName = JOINT[limbName]
-        if self.parts[limbName] and self.parts[limbName].Parent
-            and self.motors[jointName] and self.motors[jointName].Parent then
-            return self.parts[limbName], self.motors[jointName]
-        end
-
-        local partName = R6_PART_NAME[limbName]
-        local side = limbName:sub(1, 4) == "Left" and "Left" or "Right"
-        local fakePart = makeRigPart(
-            partName, config.rig.limbSize,
-            self.fakeTorso.CFrame, rig, config.rig.hiddenTransparency
-        )
-        fakePart.Color = getFakeLimbColor(side)
-
-        local c0, c1
-        if limbName == "LeftArm" then
-            c0 = CFrame.new(-1, 0.5, 0) * CFrame.Angles(0, math.rad(-90), 0)
-            c1 = CFrame.new(0.5, 0.5, 0) * CFrame.Angles(0, math.rad(-90), 0)
-        elseif limbName == "RightArm" then
-            c0 = CFrame.new(1, 0.5, 0) * CFrame.Angles(0, math.rad(90), 0)
-            c1 = CFrame.new(-0.5, 0.5, 0) * CFrame.Angles(0, math.rad(90), 0)
-        elseif limbName == "LeftLeg" then
-            c0 = CFrame.new(-1, -1, 0) * CFrame.Angles(0, math.rad(-90), 0)
-            c1 = CFrame.new(-0.5, 1, 0) * CFrame.Angles(0, math.rad(-90), 0)
-        elseif limbName == "RightLeg" then
-            c0 = CFrame.new(1, -1, 0) * CFrame.Angles(0, math.rad(90), 0)
-            c1 = CFrame.new(0.5, 1, 0) * CFrame.Angles(0, math.rad(90), 0)
-        end
-
-        local motor = Instance.new("Motor6D")
-        motor.Name = jointName
-        motor.Part0 = self.fakeTorso
-        motor.Part1 = fakePart
-        motor.C0 = c0
-        motor.C1 = c1
-        motor.Transform = CFrame.identity
-        motor.Parent = self.fakeTorso
-
-        self.parts[limbName] = fakePart
-        self.motors[jointName] = motor
-        ensureAttachState(limbName)
-        return fakePart, motor
+function Engine:GetLayer(name)
+    local layer = self._layers[name]
+    if not layer then
+        return nil
     end
+    return {
+        name = layer.name,
+        priority = layer.priority,
+        weight = layer.weight,
+        targetWeight = layer.targetWeight,
+        mode = layer.mode,
+        enabled = layer.enabled,
+        source = layer.source,
+        motorCount = countKeys(layer.transforms),
+    }
+end
 
-    function Engine:EnsureHead()
-        local rig, rigError = self:EnsureRig()
-        if not rig then return nil, rigError end
-
-        if self.fakeHead and self.fakeHead.Parent and self.motors.Neck and self.motors.Neck.Parent then
-            self.parts.Head = self.fakeHead
-            ensureAttachState("Head")
-            return self.fakeHead, self.motors.Neck
-        end
-
-        local head = makeRigPart(
-            "Head", config.rig.headSize,
-            self.fakeTorso.CFrame * CFrame.new(0, 1.5, 0), rig,
-            config.rig.invisibleTransparency
-        )
-        local sourceHead = character and character:FindFirstChild("Head")
-        if sourceHead and sourceHead:IsA("BasePart") then
-            head.Color = sourceHead.Color
-        end
-
-        local neck = Instance.new("Motor6D")
-        neck.Name = "Neck"
-        neck.Part0 = self.fakeTorso
-        neck.Part1 = head
-        neck.C0 = CFrame.new(0, 1, 0)
-        neck.C1 = CFrame.new(0, -0.5, 0)
-        neck.Parent = self.fakeTorso
-
-        self.fakeHead = head
-        self.parts.Head = head
-        self.motors.Neck = neck
-        ensureAttachState("Head")
-        return head, neck
+function Engine:SetLayerWeight(name, weight, duration, easingStyle, easingDirection)
+    local layer = self._layers[name]
+    if not layer then
+        return fail(ERROR_CODES.NOT_FOUND, "Layer was not found: " .. tostring(name))
     end
-
-    function Engine:EnsureAllParts()
-        local rig, err = self:EnsureRig()
-        if not rig then return false, err end
-        for _, name in ipairs(LIMB_NAMES) do
-            local part, limbError = self:EnsureLimb(name)
-            if not part then return false, limbError end
-        end
-        local head, headError = self:EnsureHead()
-        if not head then return false, headError end
-        if self.RefreshJointHandles then self:RefreshJointHandles() end
-        return true
+    if not validNonNegativeNumber(weight) or weight > 1 then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "weight must be between 0 and 1")
     end
+    duration = duration == nil and 0 or duration
+    if not validNonNegativeNumber(duration) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "duration must be a non-negative finite number")
+    end
+    layer.targetWeight = weight
+    if duration == 0 then
+        layer.weight = weight
+        layer.weightTween = nil
+    else
+        layer.weightTween = {
+            from = layer.weight,
+            target = weight,
+            elapsed = 0,
+            duration = duration,
+            easingStyle = resolveEasingStyle(easingStyle, self.config.motorControl.easingStyle),
+            easingDirection = resolveEasingDirection(easingDirection, self.config.motorControl.easingDirection),
+        }
+    end
+    return true
+end
 
-    ------------------------------------------------------------------------
-    -- ALIGN PIPELINE
-    ------------------------------------------------------------------------
-    function Engine:Attach(partName, target, targetAttachmentCFrame, limbAttachmentCFrame, overrides)
-        if not table.find(ALL_PART_NAMES, partName) then
-            return false, "Неизвестная часть FakeRig: " .. tostring(partName)
-        end
-        if not isBasePart(target) or not target.Parent then
-            return false, "Цель должна быть существующим BasePart"
-        end
-        if target:IsDescendantOf(character) then
-            return false, "Нельзя прикрепить часть собственного персонажа/FakeRig к самому себе"
-        end
-        if config.align.rejectFullyTransparent and target.Transparency == 1 then
-            return false, "Выбранная деталь полностью прозрачна"
-        end
-        if target.Anchored and not config.align.allowAnchoredTargets then
-            return false, "Anchored-детали запрещены настройкой allowAnchoredTargets"
-        end
+function Engine:SetLayerPriority(name, priority)
+    local layer = self._layers[name]
+    if not layer then
+        return fail(ERROR_CODES.NOT_FOUND, "Layer was not found: " .. tostring(name))
+    end
+    if not isFiniteNumber(priority) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "priority must be a finite number")
+    end
+    layer.priority = priority
+    self:_SortLayers()
+    return true
+end
 
-        local fakePart
-        if partName == "Torso" then
-            fakePart = self:EnsureRig() and self.fakeTorso
-        elseif partName == "Head" then
-            fakePart = self:EnsureHead()
+function Engine:RemoveLayer(name)
+    local layer = self._layers[name]
+    if not layer then
+        return false
+    end
+    self._layers[name] = nil
+    self:_SortLayers()
+    return true
+end
+
+function Engine:_SetLayerTransform(layer, motorName, target, options)
+    options = options or {}
+    local from = layer.transforms[motorName]
+    if not from then
+        if layer.mode == "add" or layer.mode == "pre" or layer.mode == "replace" then
+            from = IDENTITY
         else
-            fakePart = self:EnsureLimb(partName)
+            local motor = self._motors[motorName]
+            from = motor and motor.Transform or IDENTITY
         end
-        if not fakePart then return false, "Не удалось создать FakeRig-часть" end
+    end
 
-        self:Detach(partName)
-        local state = ensureAttachState(partName)
-        state.targetPart = target
-        state.originalProperties = {
-            Anchored = target.Anchored,
-            Massless = target.Massless,
-            CanCollide = target.CanCollide,
+    local duration = math.max(0, tonumber(options.duration or self.config.motorControl.defaultDuration) or 0)
+    if duration == 0 then
+        layer.transforms[motorName] = target
+        layer.transitions[motorName] = nil
+    else
+        layer.transitions[motorName] = {
+            from = from,
+            target = target,
+            elapsed = 0,
+            duration = duration,
+            easingStyle = resolveEasingStyle(options.easingStyle, self.config.motorControl.easingStyle),
+            easingDirection = resolveEasingDirection(options.easingDirection, self.config.motorControl.easingDirection),
         }
+    end
+    if options.motorWeight ~= nil then
+        layer.motorWeights[motorName] = math.clamp(tonumber(options.motorWeight) or 1, 0, 1)
+    end
+end
 
-        local ok, propertyError = pcall(function()
-            target.Anchored = false
-            target.Massless = true
-            target.CanCollide = false
-        end)
+function Engine:SetMotorTransform(nameOrMotor, transform, options)
+    local name = self:_ResolveMotorName(nameOrMotor)
+    local motor = name and self._motors[name]
+    if not motor then
+        return fail(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found: " .. tostring(nameOrMotor))
+    end
+    if not isCFrame(transform) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Transform must be a CFrame")
+    end
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    if self.config.motorControl.enabled == false then
+        return fail(ERROR_CODES.ENGINE_NOT_RUNNING, "motorControl.enabled is false")
+    end
+
+    if options.weight ~= nil and (not validNonNegativeNumber(options.weight) or options.weight > 1) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "weight must be between 0 and 1")
+    end
+    if options.priority ~= nil and not isFiniteNumber(options.priority) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "priority must be a finite number")
+    end
+    if options.duration ~= nil and not validNonNegativeNumber(options.duration) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "duration must be a non-negative finite number")
+    end
+    local layerName = options.layer or "Manual"
+    if type(layerName) ~= "string" or layerName == "" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options.layer must be a non-empty string")
+    end
+    local mode = options.mode or self.config.motorControl.defaultMode
+    if not VALID_MOTOR_MODES[mode] then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Unknown motor blend mode: " .. tostring(mode))
+    end
+    local layerOptions = {
+        priority = options.priority,
+        mode = mode,
+        weight = options.weight,
+        source = "manual",
+    }
+    if not self._layers[layerName] and options.weight == nil then
+        layerOptions.weight = self.config.motorControl.defaultWeight
+    end
+    local layer = self:_GetOrCreateLayer(layerName, layerOptions)
+    layer.mode = mode
+    if options.priority ~= nil then
+        if not isFiniteNumber(options.priority) then
+            return fail(ERROR_CODES.INVALID_ARGUMENT, "priority must be a finite number")
+        end
+        layer.priority = options.priority
+        self:_SortLayers()
+    end
+    if options.weight ~= nil then
+        if not validNonNegativeNumber(options.weight) or options.weight > 1 then
+            return fail(ERROR_CODES.INVALID_ARGUMENT, "weight must be between 0 and 1")
+        end
+        layer.weight = options.weight
+        layer.targetWeight = layer.weight
+        layer.weightTween = nil
+    end
+
+    self:_SetLayerTransform(layer, name, transform, options)
+    return true, motor
+end
+
+function Engine:OffsetMotor(nameOrMotor, offset, options)
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    local merged = copyMap(options)
+    merged.mode = merged.mode or "add"
+    return self:SetMotorTransform(nameOrMotor, offset, merged)
+end
+
+function Engine:SetMotorAngles(nameOrMotor, x, y, z, options)
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    if (x ~= nil and not isFiniteNumber(tonumber(x)))
+        or (y ~= nil and not isFiniteNumber(tonumber(y)))
+        or (z ~= nil and not isFiniteNumber(tonumber(z))) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "x, y and z must be finite numbers")
+    end
+    x, y, z = tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0
+    if options.degrees ~= false then
+        x, y, z = math.rad(x), math.rad(y), math.rad(z)
+    end
+    return self:SetMotorTransform(nameOrMotor, CFrame.Angles(x, y, z), options)
+end
+
+function Engine:MoveMotor(nameOrMotor, x, y, z, options)
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    if (x ~= nil and not isFiniteNumber(tonumber(x)))
+        or (y ~= nil and not isFiniteNumber(tonumber(y)))
+        or (z ~= nil and not isFiniteNumber(tonumber(z))) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "x, y and z must be finite numbers")
+    end
+    local merged = copyMap(options)
+    merged.mode = merged.mode or "add"
+    return self:SetMotorTransform(nameOrMotor,
+        CFrame.new(tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0), merged)
+end
+
+function Engine:SetMotorsTransform(transformMap, options)
+    if type(transformMap) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "transformMap must be a table")
+    end
+    local results, allOk = {}, true
+    for name, transform in pairs(transformMap) do
+        local ok, result = self:SetMotorTransform(name, transform, options)
+        results[name] = { ok = ok, result = result }
         if not ok then
-            self:Detach(partName)
-            return false, "Не удалось изменить свойства выбранной детали: " .. tostring(propertyError)
+            allOk = false
         end
+    end
+    return allOk, results
+end
 
-        local targetAttachment = Instance.new("Attachment")
-        targetAttachment.Name = "RAE_TargetAttachment_" .. partName
-        targetAttachment.CFrame = targetAttachmentCFrame or CFrame.identity
-        targetAttachment.Parent = target
+function Engine:SetMotorsAngles(angleMap, options)
+    if type(angleMap) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "angleMap must be a table")
+    end
+    local results, allOk = {}, true
+    for name, angles in pairs(angleMap) do
+        if type(angles) ~= "table" then
+            results[name] = { ok = false, result = makeError(ERROR_CODES.INVALID_ARGUMENT, "angles must be a table") }
+            allOk = false
+        else
+            local x = angles.x or angles[1] or 0
+            local y = angles.y or angles[2] or 0
+            local z = angles.z or angles[3] or 0
+            local ok, result = self:SetMotorAngles(name, x, y, z, options)
+            results[name] = { ok = ok, result = result }
+            if not ok then
+                allOk = false
+            end
+        end
+    end
+    return allOk, results
+end
 
-        local limbAttachment = Instance.new("Attachment")
-        limbAttachment.Name = "RAE_FakeAttachment_" .. partName
-        limbAttachment.CFrame = limbAttachmentCFrame or CFrame.identity
-        limbAttachment.Parent = fakePart
+function Engine:ClearMotorOverride(nameOrMotor)
+    local name = self:_ResolveMotorName(nameOrMotor)
+    local layer = self._layers.Manual
+    if not name or not layer then
+        return false
+    end
+    layer.transforms[name] = nil
+    layer.transitions[name] = nil
+    layer.motorWeights[name] = nil
+    if next(layer.transforms) == nil then
+        self._layers.Manual = nil
+        self:_SortLayers()
+    end
+    return true
+end
 
-        local settings = {}
-        for key, value in pairs(config.align) do settings[key] = value end
-        for key, value in pairs(overrides or {}) do settings[key] = value end
+function Engine:ClearMotorOverrides()
+    if self._layers.Manual then
+        self._layers.Manual = nil
+        self:_SortLayers()
+    end
+    return true
+end
 
-        local alignPos = Instance.new("AlignPosition")
-        alignPos.Name = "RAE_AlignPosition_" .. partName
-        alignPos.Mode = Enum.PositionAlignmentMode.TwoAttachment
-        alignPos.Attachment0 = targetAttachment
-        alignPos.Attachment1 = limbAttachment
-        alignPos.RigidityEnabled = settings.rigidityEnabled
-        alignPos.ReactionForceEnabled = settings.reactionForceEnabled
-        alignPos.ApplyAtCenterOfMass = settings.applyAtCenterOfMass
-        alignPos.MaxForce = settings.maxForce
-        alignPos.Responsiveness = settings.responsiveness
-        alignPos.Parent = fakePart
-
-        local alignOri = Instance.new("AlignOrientation")
-        alignOri.Name = "RAE_AlignOrientation_" .. partName
-        alignOri.Mode = Enum.OrientationAlignmentMode.TwoAttachment
-        alignOri.Attachment0 = targetAttachment
-        alignOri.Attachment1 = limbAttachment
-        alignOri.RigidityEnabled = settings.rigidityEnabled
-        alignOri.ReactionTorqueEnabled = settings.reactionTorqueEnabled
-        alignOri.MaxTorque = settings.maxTorque
-        alignOri.Responsiveness = settings.responsiveness
-        alignOri.Parent = fakePart
-
-        state.alignPos = alignPos
-        state.alignOri = alignOri
-        state.attachments = { targetAttachment, limbAttachment }
-        state.limbAttachment = limbAttachment
-
-        status(target.Name .. " → FakeRig." .. partName)
-        return true, state
+function Engine:ResetMotor(nameOrMotor, options)
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    local name = self:_ResolveMotorName(nameOrMotor)
+    local motor = name and self._motors[name]
+    if not motor then
+        return fail(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found: " .. tostring(nameOrMotor))
     end
 
-    function Engine:AttachByName(partName, targetName, recursive)
-        local target = workspace:FindFirstChild(targetName, recursive == true)
-        if not isBasePart(target) then
-            return false, "В Workspace не найдена деталь " .. tostring(targetName)
+    self:ClearMotorOverride(name)
+    local poseLayer = self._layers.Pose
+    if poseLayer then
+        poseLayer.transforms[name] = nil
+        poseLayer.transitions[name] = nil
+    end
+    if options.allLayers then
+        for layerName, layer in pairs(self._layers) do
+            if layer.source ~= "system" then
+                layer.transforms[name] = nil
+                layer.transitions[name] = nil
+            end
+            if next(layer.transforms) == nil and layer.source ~= "system" then
+                self._layers[layerName] = nil
+            end
         end
-        return self:Attach(partName, target)
+        self:_SortLayers()
     end
 
-    -- Exact original selection contract: accept ANY world BasePart except
-    -- Transparency == 1 and this LocalPlayer's own character/FakeRig.
-    -- Mouse.Target remains the preferred path. Some executors/games report nil
-    -- for CanQuery=false parts, so a geometric OBB ray fallback is used only
-    -- when Mouse.Target is unavailable/rejected. This fallback does not filter
-    -- CanCollide, CanQuery, CanTouch, Anchored, Name, or partial transparency.
-    local function rayPartDistance(origin, direction, part, maxDistance)
-        local ok, distance = pcall(function()
-            local cf = part.CFrame
-            local localOrigin = cf:PointToObjectSpace(origin)
-            local localDirection = cf:VectorToObjectSpace(direction)
-            local half = part.Size * 0.5
-            local tMin, tMax = -math.huge, math.huge
-            local axes = {
-                {localOrigin.X, localDirection.X, half.X},
-                {localOrigin.Y, localDirection.Y, half.Y},
-                {localOrigin.Z, localDirection.Z, half.Z},
+    motor.Transform = IDENTITY
+    if options.restoreBind then
+        local defaults = self._motorDefaults[name]
+        if defaults then
+            motor.C0 = defaults.C0
+            motor.C1 = defaults.C1
+            motor.Enabled = defaults.Enabled
+        end
+    end
+    self._lastApplied[name] = nil
+    return true, motor
+end
+
+function Engine:ResetMotors(names, options)
+    if type(names) == "string" then
+        names = { names }
+    end
+    if type(names) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "names must be a string or an array")
+    end
+    local results = {}
+    local allOk = true
+    for _, name in ipairs(names) do
+        local ok, result = self:ResetMotor(name, options)
+        results[name] = { ok = ok, result = result }
+        if not ok then
+            allOk = false
+        end
+    end
+    return allOk, results
+end
+
+function Engine:ResetAllMotors(options)
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    for _, name in ipairs(MOTOR_ORDER) do
+        if self._motors[name] then
+            self:ResetMotor(name, options)
+        end
+    end
+    return true
+end
+
+function Engine:ForEachMotor(callback)
+    if type(callback) ~= "function" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "callback must be a function")
+    end
+    for _, name in ipairs(MOTOR_ORDER) do
+        local motor = self._motors[name]
+        if motor then
+            callback(motor, name, copyMap(self._parts))
+        end
+    end
+    return true
+end
+
+function Engine:SetMotorC0(nameOrMotor, cframe)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor then
+        return fail(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found")
+    end
+    if not isCFrame(cframe) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "C0 must be a CFrame")
+    end
+    motor.C0 = cframe
+    return true, motor
+end
+
+function Engine:SetMotorC1(nameOrMotor, cframe)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor then
+        return fail(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found")
+    end
+    if not isCFrame(cframe) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "C1 must be a CFrame")
+    end
+    motor.C1 = cframe
+    return true, motor
+end
+
+function Engine:OffsetMotorC0(nameOrMotor, offset)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor then
+        return fail(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found")
+    end
+    if not isCFrame(offset) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "offset must be a CFrame")
+    end
+    motor.C0 = motor.C0 * offset
+    return true, motor
+end
+
+function Engine:OffsetMotorC1(nameOrMotor, offset)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor then
+        return fail(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found")
+    end
+    if not isCFrame(offset) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "offset must be a CFrame")
+    end
+    motor.C1 = motor.C1 * offset
+    return true, motor
+end
+
+function Engine:SetMotorEnabled(nameOrMotor, enabled)
+    local motor = self:GetMotor(nameOrMotor)
+    if not motor then
+        return fail(ERROR_CODES.MISSING_MOTOR, "Motor6D was not found")
+    end
+    if type(enabled) ~= "boolean" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "enabled must be a boolean")
+    end
+    motor.Enabled = enabled
+    return true, motor
+end
+
+-- Pose Manager -------------------------------------------------------------
+
+function Engine:CapturePose()
+    local pose = {
+        _meta = { version = self.version, rigType = "R6", capturedAt = os.clock() },
+        motors = {},
+    }
+    for _, name in ipairs(MOTOR_ORDER) do
+        local motor = self._motors[name]
+        if motor and motor.Parent then
+            pose.motors[name] = {
+                Transform = motor.Transform,
+                C0 = motor.C0,
+                C1 = motor.C1,
+                Enabled = motor.Enabled,
             }
-            for _, axis in ipairs(axes) do
-                local o, d, h = axis[1], axis[2], axis[3]
-                if math.abs(d) < 1e-8 then
-                    if o < -h or o > h then return nil end
-                else
-                    local a = (-h - o) / d
-                    local b = ( h - o) / d
-                    if a > b then a, b = b, a end
-                    if a > tMin then tMin = a end
-                    if b < tMax then tMax = b end
-                    if tMin > tMax then return nil end
-                end
+        end
+    end
+    return pose
+end
+
+function Engine:ApplyPose(pose, options)
+    if type(pose) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Pose must be a table")
+    end
+    if pose._meta and pose._meta.rigType and pose._meta.rigType ~= "R6" then
+        return fail(ERROR_CODES.INVALID_RIG, "Only R6 pose snapshots can be applied")
+    end
+    options = options or {}
+    if type(options) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Pose options must be a table")
+    end
+    if options.mode and not VALID_MOTOR_MODES[options.mode] then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Invalid pose blend mode: " .. tostring(options.mode))
+    end
+    if options.weight ~= nil and (not validNonNegativeNumber(options.weight) or options.weight > 1) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Pose weight must be between 0 and 1")
+    end
+    if options.duration ~= nil and not validNonNegativeNumber(options.duration) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Pose duration must be a non-negative finite number")
+    end
+    if options.priority ~= nil and not isFiniteNumber(options.priority) then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Pose priority must be a finite number")
+    end
+
+    local motorData = pose.motors or pose
+    local layerName = options.layer or "Pose"
+    local layerOptions = {
+        priority = options.priority,
+        mode = options.mode or "override",
+        weight = options.weight,
+        source = "pose",
+    }
+    if not self._layers[layerName] then
+        layerOptions.priority = options.priority or 40
+        layerOptions.weight = options.weight == nil and 1 or options.weight
+    end
+    local layer = self:_GetOrCreateLayer(layerName, layerOptions)
+    layer.mode = options.mode or "override"
+    if options.merge ~= true then
+        table.clear(layer.transforms)
+        table.clear(layer.transitions)
+        table.clear(layer.motorWeights)
+    end
+
+    local applied = 0
+    for name, data in pairs(motorData) do
+        local motorName = self:_ResolveMotorName(name)
+        local motor = motorName and self._motors[motorName]
+        if type(data) == "table" and isCFrame(data.Transform) and motor then
+            self:_SetLayerTransform(layer, motorName, data.Transform, options)
+            applied += 1
+            if options.includeBind then
+                if isCFrame(data.C0) then motor.C0 = data.C0 end
+                if isCFrame(data.C1) then motor.C1 = data.C1 end
             end
-            if tMax < 0 then return nil end
-            local hitDistance = tMin >= 0 and tMin or tMax
-            if hitDistance > maxDistance then return nil end
-            return hitDistance
-        end)
-        return ok and distance or nil
-    end
-
-    function Engine:PickPartFromMouse(maxDistance)
-        local function selectable(part)
-            return isBasePart(part)
-                and part.Parent ~= nil
-                and part:IsDescendantOf(workspace)
-                and part.Transparency ~= 1
-                and not (character and part:IsDescendantOf(character))
-        end
-
-        local selected
-        pcall(function() selected = mouse.Target end)
-        if selectable(selected) then
-            return selected
-        end
-
-        local unitRay
-        pcall(function() unitRay = mouse.UnitRay end)
-        if not unitRay then return nil end
-
-        local origin = unitRay.Origin
-        local direction = unitRay.Direction
-        if direction.Magnitude < 1e-6 then return nil end
-        direction = direction.Unit
-        local limit = math.clamp(tonumber(maxDistance) or 2048, 1, 8192)
-        local nearest, nearestDistance = nil, limit
-
-        -- This is called only on Tool.Activated, not every frame. It deliberately
-        -- checks all BaseParts so CanQuery=false or non-collidable targets remain
-        -- selectable; the sole transparency rule is exactly Transparency == 1.
-        for _, descendant in ipairs(workspace:GetDescendants()) do
-            if selectable(descendant) then
-                local distance = rayPartDistance(origin, direction, descendant, nearestDistance)
-                if distance and distance < nearestDistance then
-                    nearest, nearestDistance = descendant, distance
-                end
-            end
-        end
-        return nearest
-    end
-
-    function Engine:AttachToMouseTarget(partName, options)
-        options = options or {}
-        local target = options.target or self:PickPartFromMouse(options.maxDistance)
-        if not isBasePart(target) then return false, "Не найден видимый BasePart под курсором" end
-        return self:Attach(
-            partName,
-            target,
-            options.targetAttachmentCFrame,
-            options.limbAttachmentCFrame,
-            options.align
-        )
-    end
-
-    function Engine:AttachMany(mapping, options)
-        if type(mapping) ~= "table" then return false, "mapping must be a table" end
-        local results = {}
-        local allOk = true
-        for partName, target in pairs(mapping) do
-            local ok, result = self:Attach(partName, target,
-                options and options.targetAttachmentCFrame,
-                options and options.limbAttachmentCFrame,
-                options and options.align)
-            results[partName] = { ok = ok, result = result }
-            if not ok then allOk = false end
-        end
-        return allOk, results
-    end
-
-    function Engine:SetAlignOffsets(partName, targetOffset, fakeOffset)
-        local state = self.states[partName]
-        if not state or not state.targetPart then return false, "Part is not attached" end
-        local targetAttachment = state.attachments and state.attachments[1]
-        local fakeAttachment = state.limbAttachment
-        if targetAttachment and targetOffset then targetAttachment.CFrame = targetOffset end
-        if fakeAttachment and fakeOffset then fakeAttachment.CFrame = fakeOffset end
-        return true, state
-    end
-
-    function Engine:SetAlignProperties(partName, properties)
-        local state = self.states[partName]
-        if not state or not state.alignPos or not state.alignOri then
-            return false, "Part is not attached"
-        end
-        if type(properties) ~= "table" then return false, "properties must be a table" end
-        local propertyMap = {
-            RigidityEnabled = { state.alignPos, state.alignOri },
-            Responsiveness = { state.alignPos, state.alignOri },
-            MaxForce = { state.alignPos },
-            MaxTorque = { state.alignOri },
-            ApplyAtCenterOfMass = { state.alignPos },
-            ReactionForceEnabled = { state.alignPos },
-            ReactionTorqueEnabled = { state.alignOri },
-        }
-        for property, value in pairs(properties) do
-            local objects = propertyMap[property]
-            if objects then
-                for _, object in ipairs(objects) do
-                    pcall(function() object[property] = value end)
-                end
-            end
-        end
-        return true, state
-    end
-
-    function Engine:GetAttachedTargets()
-        local result = {}
-        for partName, state in pairs(self.states) do
-            if state.targetPart and state.targetPart.Parent then
-                result[partName] = state.targetPart
-            end
-        end
-        return result
-    end
-
-    ------------------------------------------------------------------------
-    -- TOOL-BASED PART PICKER (no GUI)
-    ------------------------------------------------------------------------
-    function Engine:RemoveSelectionTools()
-        for _, connection in ipairs(self._toolConnections) do
-            safeDisconnect(connection)
-        end
-        table.clear(self._toolConnections)
-
-        for _, tool in ipairs(self.tools) do
-            safeDestroy(tool)
-        end
-        table.clear(self.tools)
-
-        -- Also remove tagged tools left by an earlier execution.
-        local backpack = getBackpack(false)
-        local containers = {}
-        if backpack then table.insert(containers, backpack) end
-        if character then table.insert(containers, character) end
-        for _, container in ipairs(containers) do
-            for _, child in ipairs(container:GetChildren()) do
-                if child:IsA("Tool") and child:GetAttribute("RAESelectionTool") == true then
-                    safeDestroy(child)
-                end
+            if options.includeEnabled and type(data.Enabled) == "boolean" then
+                motor.Enabled = data.Enabled
             end
         end
     end
+    return true, applied
+end
 
-    function Engine:CreateSelectionTools()
-        if not config.tools.enabled then return false, "Tools disabled in config" end
-        self:RemoveSelectionTools()
-
-        local container = config.tools.parentToBackpack and getBackpack(true) or character
-        for _, partName in ipairs(config.tools.names) do
-            if table.find(ALL_PART_NAMES, partName) then
-                local tool = Instance.new("Tool")
-                tool.Name = partName
-                tool.ToolTip = config.tools.tooltipPrefix .. partName
-                tool.RequiresHandle = false
-                tool.CanBeDropped = false
-                tool:SetAttribute("RAESelectionTool", true)
-                tool:SetAttribute("RAEPartName", partName)
-                tool.Parent = container
-
-                local connection = tool.Activated:Connect(function()
-                    local selected = self:PickPartFromMouse()
-                    if not selected then
-                        status("Attach " .. partName .. " failed: no selectable BasePart under cursor (Transparency must not equal 1)")
-                        return
-                    end
-                    local ok, message = self:Attach(partName, selected)
-                    if not ok then
-                        status("Attach " .. partName .. " failed: " .. tostring(message))
-                    else
-                        status(selected.Name .. " → FakeRig." .. partName)
-                    end
-                end)
-
-                table.insert(self._toolConnections, connection)
-                table.insert(self.tools, tool)
-            end
+function Engine:BlendPose(poseA, poseB, alpha, options)
+    if type(poseA) ~= "table" or type(poseB) ~= "table" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "BlendPose expects two pose snapshots")
+    end
+    local left = poseA.motors or poseA
+    local right = poseB.motors or poseB
+    if alpha == nil then
+        alpha = 0.5
+    else
+        alpha = tonumber(alpha)
+        if not isFiniteNumber(alpha) then
+            return fail(ERROR_CODES.INVALID_ARGUMENT, "alpha must be a finite number")
         end
-
-        status("Создано инструментов выбора: " .. tostring(#self.tools))
-        return true, self.tools
+        alpha = math.clamp(alpha, 0, 1)
     end
 
-    ------------------------------------------------------------------------
-    -- STANDARD R6 ANIMATION CONTROLLER
-    ------------------------------------------------------------------------
-    local function stopNativeTracks(fadeTime)
-        fadeTime = fadeTime or 0
-        for _, track in pairs(Engine.nativeTracks) do
-            if track and track.IsPlaying then
-                pcall(function() track:Stop(fadeTime) end)
-            end
+    local blended = { _meta = { rigType = "R6", blended = true }, motors = {} }
+    for _, name in ipairs(MOTOR_ORDER) do
+        local a = left[name]
+        local b = right[name]
+        if a and b and isCFrame(a.Transform) and isCFrame(b.Transform) then
+            blended.motors[name] = { Transform = a.Transform:Lerp(b.Transform, alpha) }
+        elseif a and isCFrame(a.Transform) then
+            blended.motors[name] = { Transform = a.Transform }
+        elseif b and isCFrame(b.Transform) then
+            blended.motors[name] = { Transform = b.Transform }
         end
-        Engine.nativeTrackName = nil
+    end
+    return self:ApplyPose(blended, options)
+end
+
+function Engine:SavePose(name)
+    if type(name) ~= "string" or name == "" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Pose name must be a non-empty string")
+    end
+    local pose = self:CapturePose()
+    self._poseLibrary[name] = pose
+    return true, pose
+end
+
+function Engine:LoadPose(name, options)
+    local pose = self._poseLibrary[name]
+    if not pose then
+        return fail(ERROR_CODES.NOT_FOUND, "Saved pose was not found: " .. tostring(name))
+    end
+    return self:ApplyPose(pose, options)
+end
+
+function Engine:DeletePose(name)
+    local existed = self._poseLibrary[name] ~= nil
+    self._poseLibrary[name] = nil
+    return existed
+end
+
+function Engine:GetSavedPoses()
+    local names = {}
+    for name in pairs(self._poseLibrary) do
+        table.insert(names, name)
+    end
+    table.sort(names)
+    return names
+end
+
+function Engine:GetJoint(name)
+    local motorName = self:_ResolveMotorName(name)
+    if not motorName then
+        return nil
+    end
+    if not self._jointHandles then
+        self._jointHandles = {}
+    end
+    if not self._jointHandles[motorName] then
+        local handle = { Name = motorName }
+        function handle:GetMotor() return self.engine:GetMotor(self.Name) end
+        function handle:SetTransform(cf, options) return self.engine:SetMotorTransform(self.Name, cf, options) end
+        function handle:Offset(cf, options) return self.engine:OffsetMotor(self.Name, cf, options) end
+        function handle:SetAngles(x, y, z, options) return self.engine:SetMotorAngles(self.Name, x, y, z, options) end
+        function handle:SetC0(cf) return self.engine:SetMotorC0(self.Name, cf) end
+        function handle:SetC1(cf) return self.engine:SetMotorC1(self.Name, cf) end
+        function handle:Reset(options) return self.engine:ResetMotor(self.Name, options) end
+        handle.engine = self
+        self._jointHandles[motorName] = handle
+    end
+    return self._jointHandles[motorName]
+end
+
+function Engine:StartMotorControlLoop()
+    -- Motor blending is driven by the single engine PreSimulation scheduler.
+    if not self:IsReady() then
+        return fail(ERROR_CODES.ENGINE_NOT_RUNNING, "Motor control is updated by :Start()")
+    end
+    return true
+end
+
+function Engine:StopMotorControlLoop(clearOverrides)
+    -- Kept for compatibility; it never creates or disconnects a second loop.
+    if clearOverrides then
+        self:ClearMotorOverrides()
+    end
+    return true
+end
+
+-- Animation Controller -----------------------------------------------------
+
+function Engine:_StopNativeTracks(fadeTime)
+    fadeTime = math.max(0, tonumber(fadeTime) or 0)
+    for _, track in pairs(self._nativeTracks) do
+        if track and track.IsPlaying then
+            track:Stop(fadeTime)
+        end
+    end
+    self._defaultTrackName = nil
+end
+
+function Engine:StopAnimations(fadeTime)
+    fadeTime = math.max(0, tonumber(fadeTime) or 0.1)
+    self:_StopNativeTracks(fadeTime)
+    for track in pairs(self._externalTracks) do
+        if track and track.IsPlaying then
+            track:Stop(fadeTime)
+        end
+    end
+    local ids = {}
+    for id in pairs(self._proceduralAnimations) do
+        table.insert(ids, id)
+    end
+    for _, id in ipairs(ids) do
+        self:StopAnimation(id, fadeTime)
+    end
+    return true
+end
+
+function Engine:_DestroyDefaultTracks()
+    self:_StopNativeTracks(0)
+    for name, track in pairs(self._nativeTracks) do
+        if track then
+            track:Destroy()
+        end
+        self._nativeTracks[name] = nil
+    end
+    for name, animation in pairs(self._nativeAnimations) do
+        if animation and animation.Parent then
+            animation:Destroy()
+        end
+        self._nativeAnimations[name] = nil
+    end
+end
+
+function Engine:LoadDefaultAnimations()
+    if not self._animator or not self._animator.Parent then
+        return fail(ERROR_CODES.INVALID_RIG, "FakeRig Animator has not been created")
+    end
+    if self._defaultAnimator == self._animator and next(self._nativeTracks) ~= nil then
+        return true
     end
 
-    function Engine:StopAnimations(fadeTime)
-        stopNativeTracks(fadeTime or 0.1)
-        if self.animator then
-            pcall(function()
-                for _, track in ipairs(self.animator:GetPlayingAnimationTracks()) do
-                    track:Stop(fadeTime or 0.1)
-                end
+    self:_DestroyDefaultTracks()
+    for name, settings in pairs(self.config.animations.tracks) do
+        local animationId = normalizeAnimationId(settings.id)
+        if animationId then
+            local animation = Instance.new("Animation")
+            animation.Name = "RPE_Default_" .. name
+            animation.AnimationId = "rbxassetid://" .. animationId
+            animation.Parent = self._animationController
+
+            local ok, trackOrError = pcall(function()
+                return self._animator:LoadAnimation(animation)
             end)
-        end
-    end
-
-    local function destroyNativeTracks()
-        stopNativeTracks(0)
-        for name, track in pairs(Engine.nativeTracks) do
-            safeDestroy(track)
-            Engine.nativeTracks[name] = nil
-        end
-        for name, animation in pairs(Engine.nativeAnimations) do
-            safeDestroy(animation)
-            Engine.nativeAnimations[name] = nil
-        end
-        Engine.nativeAnimator = nil
-    end
-
-    function Engine:LoadDefaultAnimations()
-        if not self.animator then return false, "Animator FakeRig ещё не создан" end
-        if self.nativeAnimator == self.animator and next(self.nativeTracks) ~= nil then
-            return true
-        end
-
-        destroyNativeTracks()
-        for name, settings in pairs(config.animations.tracks) do
-            local animationId = normalizeAnimationId(settings.id)
-            if animationId then
-                local animation = Instance.new("Animation")
-                animation.Name = "RAE_Default_" .. name
-                animation.AnimationId = "rbxassetid://" .. animationId
-                animation.Parent = self.animationController or self.rig
-
-                local ok, trackOrError = pcall(function()
-                    return self.animator:LoadAnimation(animation)
-                end)
-                if ok and trackOrError then
-                    local track = trackOrError
-                    track.Priority = settings.priority or Enum.AnimationPriority.Movement
-                    track.Looped = settings.looped == true
-                    self.nativeAnimations[name] = animation
-                    self.nativeTracks[name] = track
-                else
-                    safeDestroy(animation)
-                    if config.debug.warnOnAnimationLoadFailure then
-                        warn("[ReanimateAlignEngine] Failed to load " .. name .. ": " .. tostring(trackOrError))
-                    end
+            if ok and trackOrError then
+                local track = trackOrError
+                track.Priority = settings.priority or Enum.AnimationPriority.Movement
+                track.Looped = settings.looped == true
+                self._nativeAnimations[name] = animation
+                self._nativeTracks[name] = track
+            else
+                animation:Destroy()
+                if self.config.debug.warnOnAnimationLoadFailure then
+                    self:_Warn("Failed to load default animation " .. name .. ": " .. tostring(trackOrError))
                 end
             end
         end
+    end
+    self._defaultAnimator = self._animator
+    return next(self._nativeTracks) ~= nil
+end
 
-        self.nativeAnimator = self.animator
-        return next(self.nativeTracks) ~= nil
+function Engine:PlayDefault(name, speed, fadeTime, weight)
+    local track = self._nativeTracks[name]
+    if not track then
+        return fail(ERROR_CODES.NOT_FOUND, "Default animation track is not loaded: " .. tostring(name))
     end
 
-    function Engine:PlayDefault(name, speed, fadeTime, weight)
-        local track = self.nativeTracks[name]
-        if not track then return false, "Не загружен default track: " .. tostring(name) end
+    fadeTime = fadeTime == nil and self.config.animations.fadeTime or math.max(0, tonumber(fadeTime) or 0)
+    speed = tonumber(speed) or 1
+    weight = tonumber(weight) or 1
 
-        fadeTime = fadeTime == nil and config.animations.fadeTime or fadeTime
-        if self.nativeTrackName == name and track.IsPlaying then
-            if speed then track:AdjustSpeed(speed) end
-            return true, track
-        end
-
-        for otherName, otherTrack in pairs(self.nativeTracks) do
-            if otherName ~= name and otherTrack.IsPlaying then
-                otherTrack:Stop(fadeTime)
-            end
-        end
-
-        track:Play(fadeTime, weight or 1, speed or 1)
-        self.nativeTrackName = name
+    if self._defaultTrackName == name and track.IsPlaying then
+        track:AdjustSpeed(speed)
         return true, track
     end
 
-    local function updateNativeLocomotion()
-        if not Engine._started or not config.animations.enabled or not Engine.autoMirror
-            or Engine.playerMirrorEnabled then
-            return
-        end
-
-        if not Engine.motors["Right Shoulder"] or not Engine.motors["Left Shoulder"]
-            or not Engine.motors["Right Hip"] or not Engine.motors["Left Hip"] then
-            return
-        end
-        if not Engine:LoadDefaultAnimations() then return end
-
-        local humanoid = getHumanoid()
-        if not humanoid then return end
-
-        local state = humanoid:GetState()
-        if state == Enum.HumanoidStateType.Seated then
-            if not Engine:PlayDefault("Sit", 1) then Engine:PlayDefault("Idle", 1) end
-            return
-        elseif state == Enum.HumanoidStateType.Swimming then
-            local moving = humanoid.MoveDirection.Magnitude > 0.06
-            if moving then
-                Engine:PlayDefault("Swim", math.clamp(humanoid.MoveDirection.Magnitude * 1.15, 0.45, 1.25))
-            else
-                if not Engine:PlayDefault("SwimIdle", 1) then Engine:PlayDefault("Idle", 1) end
-            end
-            return
-        elseif state == Enum.HumanoidStateType.Climbing then
-            local root = getRootPart()
-            local verticalSpeed = root and math.abs(root.AssemblyLinearVelocity.Y) or 0
-            local hasInput = humanoid.MoveDirection.Magnitude > 0.05
-            if not hasInput or verticalSpeed < 0.2 then
-                if not Engine:PlayDefault("Idle", 1) then stopNativeTracks(0.1) end
-            else
-                Engine:PlayDefault("Climb", math.clamp(verticalSpeed / 7, 0.5, 1.5))
-            end
-            return
-        elseif state == Enum.HumanoidStateType.Jumping then
-            if not Engine:PlayDefault("Jump", 1) then Engine:PlayDefault("Fall", 1) end
-            return
-        elseif state == Enum.HumanoidStateType.Freefall then
-            local jumpTrack = Engine.nativeTracks.Jump
-            if jumpTrack and jumpTrack.IsPlaying then return end
-            if not Engine:PlayDefault("Fall", 1) then Engine:PlayDefault("Idle", 1) end
-            return
-        end
-
-        local root = getRootPart()
-        local horizontalSpeed = 0
-        if root then
-            local velocity = root.AssemblyLinearVelocity
-            horizontalSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
-        end
-
-        local moving = humanoid.MoveDirection.Magnitude > 0.04 or horizontalSpeed > 1
-        if moving and humanoid.FloorMaterial ~= Enum.Material.Air then
-            local reference = math.max(0.01, config.animations.walkReferenceSpeed)
-            local speed = math.clamp(horizontalSpeed / reference, 0.7, 1.6)
-            Engine:PlayDefault("Walk", speed)
-        else
-            local idleName = Engine.nativeTrackName
-            if idleName ~= "Idle" and idleName ~= "IdleAlt" then
-                idleName = (math.random() < config.animations.idleAltChance) and "IdleAlt" or "Idle"
-            end
-            if not Engine:PlayDefault(idleName, 1) then Engine:PlayDefault("Idle", 1) end
+    for otherName, otherTrack in pairs(self._nativeTracks) do
+        if otherName ~= name and otherTrack.IsPlaying then
+            otherTrack:Stop(fadeTime)
         end
     end
 
-    function Engine:SetDefaultAnimationsEnabled(enabled)
-        config.animations.enabled = enabled == true
-        if not config.animations.enabled then
-            stopNativeTracks(0.1)
-        else
-            self.autoMirror = true
-            self:LoadDefaultAnimations()
-        end
-        return config.animations.enabled
+    local ok, playError = pcall(function()
+        track:Play(fadeTime, weight, speed)
+    end)
+    if not ok then
+        return fail(ERROR_CODES.RESOURCE_DESTROYED, "AnimationTrack:Play failed: " .. tostring(playError))
     end
+    self._defaultTrackName = name
+    return true, track
+end
 
-    function Engine:LoadAnimation(animationOrId)
-        if not self.animator then return nil, "Animator FakeRig ещё не создан" end
-        local animation = animationOrId
-        local owned = false
-        if type(animationOrId) == "string" or type(animationOrId) == "number" then
-            local id = normalizeAnimationId(animationOrId)
-            if not id then return nil, "Некорректный AnimationId" end
-            animation = Instance.new("Animation")
-            animation.AnimationId = "rbxassetid://" .. id
-            animation.Parent = self.animationController or self.rig
-            owned = true
-        end
-        if not animation or not animation:IsA("Animation") then
-            return nil, "Передай Animation instance или numeric/string AnimationId"
-        end
-        local ok, trackOrError = pcall(function()
-            return self.animator:LoadAnimation(animation)
-        end)
-        if not ok then
-            if owned then safeDestroy(animation) end
-            return nil, trackOrError
-        end
-        if owned then
-            self._ownedAnimations = self._ownedAnimations or {}
-            table.insert(self._ownedAnimations, animation)
-        end
-        return trackOrError
+function Engine:SetDefaultAnimationsEnabled(enabled)
+    if type(enabled) ~= "boolean" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "enabled must be a boolean")
     end
-
-    function Engine:PlayAnimation(animationOrId, options)
-        options = options or {}
-        if options.stopMirror ~= false and self.playerMirrorEnabled then
-            self:StopPlayerMirror(true)
-        end
-        if options.stopDefault ~= false then
-            stopNativeTracks(options.fadeTime or 0.1)
-            self.autoMirror = false
-        end
-
-        local track, err = self:LoadAnimation(animationOrId)
-        if not track then return nil, err end
-        if options.priority then track.Priority = options.priority end
-        if options.looped ~= nil then track.Looped = options.looped == true end
-        local ok, playError = pcall(function()
-            track:Play(options.fadeTime or 0.12, options.weight or 1, options.speed or 1)
-        end)
-        if not ok then
-            safeDestroy(track)
-            return nil, playError
-        end
-        return track
-    end
-
-    function Engine:ResumeDefaultAnimations()
-        self.autoMirror = true
-        config.animations.enabled = true
+    self.config.animations.enabled = enabled
+    if not enabled then
+        self:_StopNativeTracks(0.1)
+    else
+        self._autoLocomotion = true
         self:LoadDefaultAnimations()
-        return true
+    end
+    return true, enabled
+end
+
+function Engine:LoadAnimation(animationOrId)
+    if not self._animator or not self._animator.Parent then
+        return nil, makeError(ERROR_CODES.INVALID_RIG, "FakeRig Animator has not been created")
     end
 
-    ------------------------------------------------------------------------
-    -- OPTIONAL PLAYER ANIMATION MIRROR (STRICT R6 -> FAKE R6)
-    ------------------------------------------------------------------------
-    local function buildSourceMotorMap(sourceCharacter)
-        local valid, validationError = validateR6Character(sourceCharacter)
-        if not valid then return nil, validationError end
+    local animation = animationOrId
+    local ownedAnimation = false
+    if type(animationOrId) == "string" or type(animationOrId) == "number" then
+        local id = normalizeAnimationId(animationOrId)
+        if not id then
+            return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Invalid AnimationId")
+        end
+        animation = Instance.new("Animation")
+        animation.AnimationId = "rbxassetid://" .. id
+        animation.Parent = self._animationController
+        ownedAnimation = true
+    end
+    if typeof(animation) ~= "Instance" or not animation:IsA("Animation") then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Pass an Animation Instance or numeric/string asset id")
+    end
 
-        local result = {}
-        for _, motorName in ipairs(REQUIRED_R6_MOTORS) do
-            local sourceMotor = nil
-            for _, descendant in ipairs(sourceCharacter:GetDescendants()) do
-                if descendant:IsA("Motor6D") and descendant.Name == motorName
-                    and descendant.Part0 and descendant.Part1
-                    and not descendant:FindFirstAncestorOfClass("Accessory")
-                    and not descendant:FindFirstAncestorOfClass("Tool")
-                    and (not Engine.rig or not descendant:IsDescendantOf(Engine.rig)) then
-                    sourceMotor = descendant
-                    break
-                end
-            end
-            if not sourceMotor then
-                return nil, "Source R6 Motor6D is missing: " .. motorName
-            end
-            if sourceMotor and sourceMotor.Part0 and sourceMotor.Part1 then
-                result[motorName] = {
-                    main = sourceMotor,
-                    mainBaseC0 = sourceMotor.C0,
-                    mainBaseC1 = sourceMotor.C1,
-                    extras = {},
-                    extraBases = {},
-                }
+    local ok, trackOrError = pcall(function()
+        return self._animator:LoadAnimation(animation)
+    end)
+    if not ok then
+        if ownedAnimation then
+            animation:Destroy()
+        end
+        return nil, makeError(ERROR_CODES.RESOURCE_DESTROYED, tostring(trackOrError))
+    end
+
+    local record = { track = trackOrError, animation = ownedAnimation and animation or nil }
+    self._externalTracks[trackOrError] = record
+    record.destroyConnection = self:_Connect(trackOrError.Destroying, function()
+        self:_Disconnect(record.destroyConnection)
+        self._externalTracks[trackOrError] = nil
+        if record.animation and record.animation.Parent then
+            record.animation:Destroy()
+        end
+    end)
+    return trackOrError
+end
+
+function Engine:PlayAnimation(animationOrId, options)
+    options = options or {}
+    if type(options) ~= "table" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+    if not self:IsReady() then
+        return nil, makeError(ERROR_CODES.ENGINE_NOT_RUNNING, "Call :Start() before playing an animation")
+    end
+    local fadeTime = options.fadeTime == nil and 0.12 or options.fadeTime
+    local weight = options.weight == nil and 1 or options.weight
+    local speed = options.speed == nil and 1 or options.speed
+    if not validNonNegativeNumber(fadeTime) then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "fadeTime must be a non-negative finite number")
+    end
+    if not validNonNegativeNumber(weight) or weight > 1 then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "weight must be between 0 and 1")
+    end
+    if not isFiniteNumber(speed) or speed <= 0 then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "speed must be a positive finite number")
+    end
+    if options.looped ~= nil and type(options.looped) ~= "boolean" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "looped must be a boolean")
+    end
+    if options.priority ~= nil and (typeof(options.priority) ~= "EnumItem"
+        or options.priority.EnumType ~= Enum.AnimationPriority) then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "priority must be an Enum.AnimationPriority")
+    end
+
+    local track, loadError = self:LoadAnimation(animationOrId)
+    if not track then
+        return nil, loadError
+    end
+
+    if options.stopMirror ~= false and self._playerMirrorEnabled then
+        self:StopPlayerMirror(true)
+    end
+    if options.stopDefault ~= false then
+        self:_StopNativeTracks(fadeTime)
+        self._autoLocomotion = false
+    end
+
+    if options.priority then
+        track.Priority = options.priority
+    end
+    if options.looped ~= nil then
+        track.Looped = options.looped == true
+    end
+
+    local ok, playError = pcall(function()
+        track:Play(fadeTime, weight, speed)
+    end)
+    if not ok then
+        local record = self._externalTracks[track]
+        if record then
+            self:_Disconnect(record.destroyConnection)
+            self._externalTracks[track] = nil
+            if record.animation and record.animation.Parent then
+                record.animation:Destroy()
             end
         end
-        return result
+        track:Destroy()
+        return nil, makeError(ERROR_CODES.RESOURCE_DESTROYED, tostring(playError))
+    end
+    return track
+end
+
+function Engine:ResumeDefaultAnimations()
+    self._autoLocomotion = true
+    self.config.animations.enabled = true
+    local loaded, result = self:LoadDefaultAnimations()
+    if not loaded then
+        return false, result
+    end
+    return true
+end
+
+function Engine:_UpdateLocomotion(dt)
+    if not self.config.animations.enabled or not self._autoLocomotion or self._playerMirrorEnabled then
+        return
+    end
+    if next(self._nativeTracks) == nil then
+        self:LoadDefaultAnimations()
     end
 
-    local function motorRelativePose(sourceMotor, baseC0, baseC1)
-        if not sourceMotor or not sourceMotor.Parent then
-            return CFrame.identity, CFrame.identity
+    local humanoid = self._humanoid
+    if not humanoid or humanoid.Health <= 0 then
+        return
+    end
+
+    local state = humanoid:GetState()
+    if state == Enum.HumanoidStateType.Seated then
+        if not self:PlayDefault("Sit", 1) then self:PlayDefault("Idle", 1) end
+        return
+    elseif state == Enum.HumanoidStateType.Swimming then
+        local moving = humanoid.MoveDirection.Magnitude > 0.06
+        if moving then
+            self:PlayDefault("Swim", math.clamp(humanoid.MoveDirection.Magnitude * 1.15, 0.45, 1.25))
+        elseif not self:PlayDefault("SwimIdle", 1) then
+            self:PlayDefault("Idle", 1)
         end
-        baseC0 = baseC0 or sourceMotor.C0
-        baseC1 = baseC1 or sourceMotor.C1
-        local neutral = baseC0 * baseC1:Inverse()
-        local current = sourceMotor.C0 * sourceMotor.Transform * sourceMotor.C1:Inverse()
-        return current, neutral
+        return
+    elseif state == Enum.HumanoidStateType.Climbing then
+        local root = self:GetRootPart()
+        local verticalSpeed = root and math.abs(root.AssemblyLinearVelocity.Y) or 0
+        local hasInput = humanoid.MoveDirection.Magnitude > 0.05
+        if not hasInput or verticalSpeed < 0.2 then
+            if not self:PlayDefault("Idle", 1) then self:_StopNativeTracks(0.1) end
+        else
+            self:PlayDefault("Climb", math.clamp(verticalSpeed / 7, 0.5, 1.5))
+        end
+        return
+    elseif state == Enum.HumanoidStateType.Jumping then
+        if not self:PlayDefault("Jump", 1) then self:PlayDefault("Fall", 1) end
+        return
+    elseif state == Enum.HumanoidStateType.Freefall then
+        local jumpTrack = self._nativeTracks.Jump
+        if jumpTrack and jumpTrack.IsPlaying then return end
+        if not self:PlayDefault("Fall", 1) then self:PlayDefault("Idle", 1) end
+        return
     end
 
-    local function getToolHoldOffset(motor)
-        if not motor then return CFrame.identity end
-        local basis = motor.C0.Rotation
-        local worldForwardRaise = CFrame.Angles(math.rad(78), 0, 0)
-        return basis:Inverse() * worldForwardRaise * basis
+    local root = self:GetRootPart()
+    local horizontalSpeed = 0
+    if root then
+        local velocity = root.AssemblyLinearVelocity
+        horizontalSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+    end
+    local moving = humanoid.MoveDirection.Magnitude > 0.04 or horizontalSpeed > 1
+    if moving and humanoid.FloorMaterial ~= Enum.Material.Air then
+        local reference = math.max(0.01, self.config.animations.walkReferenceSpeed)
+        self:PlayDefault("Walk", math.clamp(horizontalSpeed / reference, 0.7, 1.6))
+    else
+        local idleName = self._defaultTrackName
+        if idleName ~= "Idle" and idleName ~= "IdleAlt" then
+            idleName = math.random() < self.config.animations.idleAltChance and "IdleAlt" or "Idle"
+        end
+        if not self:PlayDefault(idleName or "Idle", 1) then
+            self:PlayDefault("Idle", 1)
+        end
+    end
+end
+
+-- Procedural animation is represented as a named pose layer. A single
+-- PreSimulation connection samples every clip, so animations do not each own
+-- a Heartbeat/RenderStepped connection.
+
+function Engine:_NormalizeKeyframes(keyframes)
+    if type(keyframes) ~= "table" or #keyframes == 0 then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "keyframes must be a non-empty array")
     end
 
-    local function characterHasEquippedTool(sourceCharacter)
-        if not sourceCharacter then return false end
-        for _, child in ipairs(sourceCharacter:GetChildren()) do
-            if child:IsA("Tool") and child.Name ~= "DeleteScript" then
-                return true
+    local normalized = {}
+    for index, frame in ipairs(keyframes) do
+        if type(frame) ~= "table" then
+            return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Keyframe " .. index .. " must be a table")
+        end
+        local time = tonumber(frame.time or frame.t)
+        if not isFiniteNumber(time) or time < 0 then
+            return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Keyframe " .. index .. " requires a non-negative finite time/t")
+        end
+        local poseInput = frame.pose or frame.motors or {}
+        if type(poseInput) ~= "table" then
+            return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Keyframe pose must be a motor map")
+        end
+
+        local pose = {}
+        for motorKey, value in pairs(poseInput) do
+            local motorName = self:_ResolveMotorName(motorKey)
+            local transform = isCFrame(value) and value or (type(value) == "table" and value.Transform or nil)
+            if not motorName or not isCFrame(transform) then
+                return nil, makeError(ERROR_CODES.INVALID_ARGUMENT,
+                    "Keyframe " .. index .. " has an invalid motor transform for " .. tostring(motorKey))
+            end
+            pose[motorName] = transform
+        end
+        table.insert(normalized, {
+            time = time,
+            pose = pose,
+            easingStyle = resolveEasingStyle(frame.easingStyle, self.config.motorControl.easingStyle),
+            easingDirection = resolveEasingDirection(frame.easingDirection, self.config.motorControl.easingDirection),
+        })
+    end
+
+    table.sort(normalized, function(a, b)
+        return a.time < b.time
+    end)
+    for index = 2, #normalized do
+        if normalized[index].time <= normalized[index - 1].time then
+            return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Keyframe times must be unique and strictly increasing")
+        end
+    end
+    return normalized
+end
+
+function Engine:_SampleKeyframes(frames, timePosition)
+    if #frames == 1 or timePosition <= frames[1].time then
+        return copyMap(frames[1].pose)
+    end
+
+    local frameA = frames[#frames]
+    local frameB = frames[#frames]
+    for index = 1, #frames - 1 do
+        if timePosition <= frames[index + 1].time then
+            frameA = frames[index]
+            frameB = frames[index + 1]
+            break
+        end
+    end
+
+    if frameA == frameB then
+        return copyMap(frameA.pose)
+    end
+
+    local alpha = (timePosition - frameA.time) / (frameB.time - frameA.time)
+    alpha = easeAlpha(alpha, frameA.easingStyle, frameA.easingDirection)
+    local pose = {}
+    for _, motorName in ipairs(MOTOR_ORDER) do
+        local from = frameA.pose[motorName]
+        local target = frameB.pose[motorName]
+        if from and target then
+            pose[motorName] = from:Lerp(target, alpha)
+        elseif target then
+            pose[motorName] = IDENTITY:Lerp(target, alpha)
+        elseif from then
+            pose[motorName] = from
+        end
+    end
+    return pose
+end
+
+function Engine:_RemoveProceduralAnimation(record)
+    self._proceduralAnimations[record.id] = nil
+    self._layers[record.layerName] = nil
+    self:_SortLayers()
+end
+
+function Engine:PlayProceduralAnimation(name, keyframes, options)
+    if not self:IsReady() then
+        return nil, makeError(ERROR_CODES.ENGINE_NOT_RUNNING, "Call :Start() before playing procedural animations")
+    end
+    if type(name) ~= "string" or name == "" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Animation name must be a non-empty string")
+    end
+    options = options or {}
+    if type(options) ~= "table" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "options must be a table")
+    end
+
+    local frames, frameError = self:_NormalizeKeyframes(keyframes)
+    if not frames then
+        return nil, frameError
+    end
+    local lastTime = frames[#frames].time
+    local duration = options.duration == nil and lastTime or tonumber(options.duration)
+    if not isFiniteNumber(duration) or duration < lastTime then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "duration must be finite and at least the last keyframe time")
+    end
+    local speed = options.speed == nil and 1 or tonumber(options.speed)
+    if not isFiniteNumber(speed) or speed <= 0 then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "speed must be a positive finite number")
+    end
+    if options.weight ~= nil and (not validNonNegativeNumber(options.weight) or options.weight > 1) then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "weight must be between 0 and 1")
+    end
+    if options.looped ~= nil and type(options.looped) ~= "boolean" then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "looped must be a boolean")
+    end
+    local fadeIn = options.fadeIn == nil and 0.1 or tonumber(options.fadeIn)
+    local fadeOut = options.fadeOut == nil and 0.1 or tonumber(options.fadeOut)
+    if not validNonNegativeNumber(fadeIn) or not validNonNegativeNumber(fadeOut) then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "fadeIn and fadeOut must be non-negative finite numbers")
+    end
+    local priority = options.priority == nil and 60 or options.priority
+    if not isFiniteNumber(priority) then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "priority must be a finite number")
+    end
+
+    local mode = options.mode or "override"
+    if not VALID_MOTOR_MODES[mode] then
+        return nil, makeError(ERROR_CODES.INVALID_ARGUMENT, "Invalid animation blend mode: " .. tostring(mode))
+    end
+    self._animationCounter += 1
+    local id = name .. "#" .. tostring(self._animationCounter)
+    local layerName = "Animation:" .. id
+    local record = {
+        id = id,
+        name = name,
+        keyframes = frames,
+        duration = duration,
+        elapsed = 0,
+        speed = speed,
+        looped = options.looped == true,
+        fadeIn = fadeIn,
+        fadeOut = fadeOut,
+        fadeOutElapsed = 0,
+        fadeOutStarted = false,
+        currentWeight = 0,
+        targetWeight = math.clamp(tonumber(options.weight) or 1, 0, 1),
+        priority = priority,
+        mode = mode,
+        layerName = layerName,
+        enabled = true,
+    }
+
+    local layer = self:_GetOrCreateLayer(layerName, {
+        priority = record.priority,
+        mode = mode,
+        weight = 1,
+        source = "procedural",
+    })
+    layer.source = "procedural"
+    layer.weight = 1
+    layer.mode = mode
+    record.layer = layer
+    self._proceduralAnimations[id] = record
+
+    local handle = {
+        id = id,
+        name = name,
+    }
+    function handle:Stop(fadeTime)
+        return self.engine:StopAnimation(self.id, fadeTime)
+    end
+    handle.engine = self
+    return handle
+end
+
+function Engine:StopAnimation(nameOrId, fadeTime)
+    fadeTime = math.max(0, tonumber(fadeTime) or 0.1)
+    local stopped = 0
+    for id, record in pairs(self._proceduralAnimations) do
+        if id == nameOrId or record.name == nameOrId then
+            if fadeTime == 0 then
+                self:_RemoveProceduralAnimation(record)
+            else
+                record.fadeOutStarted = true
+                record.fadeOutElapsed = 0
+                record.fadeOutFrom = record.currentWeight
+                record.fadeOut = fadeTime
+            end
+            stopped += 1
+        end
+    end
+
+    if typeof(nameOrId) == "Instance" and nameOrId:IsA("AnimationTrack") then
+        if nameOrId.IsPlaying then
+            nameOrId:Stop(fadeTime)
+        end
+        stopped += 1
+    elseif type(nameOrId) == "string" then
+        for track in pairs(self._externalTracks) do
+            if track.Name == nameOrId and track.IsPlaying then
+                track:Stop(fadeTime)
+                stopped += 1
             end
         end
+    end
+    return stopped > 0, stopped
+end
+
+function Engine:GetActiveAnimations()
+    local result = {}
+    for id, animation in pairs(self._proceduralAnimations) do
+        table.insert(result, {
+            id = id,
+            name = animation.name,
+            kind = "procedural",
+            weight = animation.currentWeight,
+            priority = animation.priority,
+            timePosition = animation.elapsed,
+            duration = animation.duration,
+            looped = animation.looped,
+        })
+    end
+    for name, track in pairs(self._nativeTracks) do
+        if track and track.IsPlaying then
+            table.insert(result, {
+                id = name,
+                name = name,
+                kind = "default",
+                weight = track.WeightCurrent,
+                priority = track.Priority,
+                timePosition = track.TimePosition,
+                looped = track.Looped,
+            })
+        end
+    end
+    for track in pairs(self._externalTracks) do
+        if track and track.IsPlaying then
+            table.insert(result, {
+                id = track.Name,
+                name = track.Name,
+                kind = "asset",
+                weight = track.WeightCurrent,
+                priority = track.Priority,
+                timePosition = track.TimePosition,
+                looped = track.Looped,
+            })
+        end
+    end
+    table.sort(result, function(a, b)
+        return tostring(a.id) < tostring(b.id)
+    end)
+    return result
+end
+
+function Engine:_UpdateLayerTransitions(dt)
+    for _, layer in pairs(self._layers) do
+        if layer.weightTween then
+            local tween = layer.weightTween
+            tween.elapsed = math.min(tween.duration, tween.elapsed + dt)
+            local alpha = easeAlpha(tween.elapsed / tween.duration, tween.easingStyle, tween.easingDirection)
+            layer.weight = tween.from + (tween.target - tween.from) * alpha
+            if tween.elapsed >= tween.duration then
+                layer.weight = tween.target
+                layer.weightTween = nil
+            end
+        end
+
+        for motorName, tween in pairs(layer.transitions) do
+            tween.elapsed = math.min(tween.duration, tween.elapsed + dt)
+            local alpha = easeAlpha(tween.elapsed / tween.duration, tween.easingStyle, tween.easingDirection)
+            layer.transforms[motorName] = tween.from:Lerp(tween.target, alpha)
+            if tween.elapsed >= tween.duration then
+                layer.transforms[motorName] = tween.target
+                layer.transitions[motorName] = nil
+            end
+        end
+    end
+end
+
+function Engine:_UpdateProceduralAnimations(dt)
+    local remove = {}
+    for id, record in pairs(self._proceduralAnimations) do
+        if not record.fadeOutStarted then
+            record.elapsed += dt * record.speed
+            if record.duration > 0 and not record.looped and record.elapsed >= record.duration then
+                record.elapsed = record.duration
+                record.fadeOutStarted = true
+                record.fadeOutElapsed = 0
+                local fadeInAlpha = record.fadeIn <= 0 and 1
+                    or math.clamp(record.elapsed / record.fadeIn, 0, 1)
+                record.fadeOutFrom = record.targetWeight * fadeInAlpha
+            end
+        end
+
+        local sampleTime
+        if record.looped and record.duration > 0 then
+            sampleTime = record.elapsed % record.duration
+        else
+            sampleTime = math.min(record.elapsed, record.duration)
+        end
+        local pose = self:_SampleKeyframes(record.keyframes, sampleTime)
+        local layer = record.layer
+        layer.transforms = pose
+        layer.transitions = {}
+
+        local inAlpha = record.fadeIn <= 0 and 1 or math.clamp(record.elapsed / record.fadeIn, 0, 1)
+        local weight = record.targetWeight * inAlpha
+        if record.fadeOutStarted then
+            record.fadeOutElapsed += dt
+            local fadeAlpha = record.fadeOut <= 0 and 1 or math.clamp(record.fadeOutElapsed / record.fadeOut, 0, 1)
+            weight = record.fadeOutFrom * (1 - fadeAlpha)
+            if fadeAlpha >= 1 then
+                table.insert(remove, record)
+            end
+        end
+        record.currentWeight = weight
+        layer.weight = weight
+    end
+
+    for _, record in ipairs(remove) do
+        self:_RemoveProceduralAnimation(record)
+    end
+end
+
+function Engine:_HasEquippedTool(character)
+    if not character then
         return false
     end
+    for _, child in ipairs(character:GetChildren()) do
+        if child:IsA("Tool") then
+            return true
+        end
+    end
+    return false
+end
 
-    local function readMirroredMotorPose(record, targetMotor, isRoot)
-        if not record or not record.main or not record.main.Parent or not targetMotor then
-            return CFrame.identity
-        end
-        local current, neutral = motorRelativePose(record.main, record.mainBaseC0, record.mainBaseC1)
-        for index, extraMotor in ipairs(record.extras or {}) do
-            if extraMotor and extraMotor.Parent then
-                local base = record.extraBases and record.extraBases[index]
-                local currentExtra, neutralExtra = motorRelativePose(
-                    extraMotor,
-                    base and base.c0 or nil,
-                    base and base.c1 or nil
-                )
-                current = current * currentExtra
-                neutral = neutral * neutralExtra
-            end
-        end
+function Engine:_GetToolHoldOffset(motor)
+    local basis = motor.C0.Rotation
+    local raised = CFrame.Angles(math.rad(78), 0, 0)
+    return basis:Inverse() * raised * basis
+end
 
-        local sourceDelta = current * neutral:Inverse()
-        local targetC0 = targetMotor.C0
-        local targetDelta = targetC0:Inverse() * sourceDelta * targetC0
-        if isRoot then
-            local position = targetDelta.Position
-            local limit = config.mirror.rootTranslationLimit
-            if position.Magnitude > limit then
-                targetDelta = CFrame.new(position.Unit * limit) * targetDelta.Rotation
-            end
-        end
-        return targetDelta
+function Engine:_UpdateToolHold(dt)
+    local shouldCopy = not self._playerMirrorEnabled or self.config.mirror.copyToolPose
+    local equipped = shouldCopy and self:_HasEquippedTool(self._character)
+    if equipped then
+        self._toolHoldAlpha = math.min(1, self._toolHoldAlpha + dt * 8)
+    else
+        self._toolHoldAlpha = math.max(0, self._toolHoldAlpha - dt * 12)
     end
 
-    local function registerSourceTrack(sourceTrack)
-        if not Engine.playerMirrorEnabled or not sourceTrack or Engine._mirroredSourceTracks[sourceTrack] then
+    local layer = self._layers.ToolHold
+    if self._toolHoldAlpha > 0 then
+        if not layer then
+            layer = self:_GetOrCreateLayer("ToolHold", {
+                priority = 25,
+                mode = "add",
+                weight = 1,
+                source = "system",
+            })
+        end
+        local motor = self._motors["Right Shoulder"]
+        if motor then
+            layer.transforms["Right Shoulder"] = IDENTITY:Lerp(self:_GetToolHoldOffset(motor), self._toolHoldAlpha)
+            layer.mode = "add"
+        end
+    elseif layer then
+        self._layers.ToolHold = nil
+        self:_SortLayers()
+    end
+end
+
+-- Player mirror is a pose source, not a replication mechanism. It samples the
+-- local character's current R6 Motor6D transforms and feeds them into the same
+-- blend pipeline used by procedural layers.
+
+function Engine:_BuildSourceMotorMap(sourceCharacter)
+    local valid, reason = self:IsR6Character(sourceCharacter)
+    if not valid then
+        return nil, makeError(ERROR_CODES.INVALID_RIG, reason)
+    end
+
+    local sourceMap = {}
+    for _, motorName in ipairs(MOTOR_ORDER) do
+        local expectedParts = REQUIRED_MOTOR_PARTS[motorName]
+        local part0 = sourceCharacter:FindFirstChild(expectedParts[1])
+        local parent = part0
+        local motor = parent and parent:FindFirstChild(motorName)
+        if not motor or not motor:IsA("Motor6D") or motor.Part0 ~= part0
+            or not motor.Part1 or motor.Part1.Name ~= expectedParts[2] then
+            return nil, makeError(ERROR_CODES.MISSING_MOTOR, "Source R6 Motor6D is missing: " .. motorName)
+        end
+        sourceMap[motorName] = {
+            motor = motor,
+            baseC0 = motor.C0,
+            baseC1 = motor.C1,
+        }
+    end
+    return sourceMap
+end
+
+function Engine:StartPlayerMirror()
+    if not self:IsReady() then
+        return fail(ERROR_CODES.ENGINE_NOT_RUNNING, "Call :Start() before starting Player Mirror")
+    end
+    if self._playerMirrorEnabled then
+        return true
+    end
+
+    local sourceMap, mapError = self:_BuildSourceMotorMap(self._character)
+    if not sourceMap then
+        return false, mapError
+    end
+
+    self._sourceMotors = sourceMap
+    self._playerMirrorEnabled = true
+    self._autoLocomotion = false
+    self:_StopNativeTracks(0.08)
+
+    local sourceCharacter = self._character
+    table.insert(self._mirrorConnections, self:_Connect(sourceCharacter.DescendantAdded, function(descendant)
+        if descendant:IsA("Motor6D") and self._playerMirrorEnabled then
+            local refreshed, refreshError = self:_BuildSourceMotorMap(sourceCharacter)
+            if refreshed then
+                self._sourceMotors = refreshed
+            else
+                self:_Warn("Player Mirror source rig changed: " .. tostring(refreshError.message))
+            end
+        end
+    end))
+    self:_SetStatus("Player Mirror enabled (R6 to R6, local pose sampling)")
+    return true
+end
+
+function Engine:StopPlayerMirror(resumeNative)
+    if not self._playerMirrorEnabled then
+        return true
+    end
+    self._playerMirrorEnabled = false
+    self._sourceMotors = nil
+    for _, connection in ipairs(self._mirrorConnections) do
+        self:_Disconnect(connection)
+    end
+    table.clear(self._mirrorConnections)
+    self._toolHoldAlpha = 0
+
+    local holdLayer = self._layers.ToolHold
+    if holdLayer then
+        self._layers.ToolHold = nil
+        self:_SortLayers()
+    end
+    for _, motor in pairs(self._motors) do
+        if motor and motor.Parent then
+            motor.Transform = IDENTITY
+        end
+    end
+    table.clear(self._lastApplied)
+
+    if resumeNative ~= false then
+        self._autoLocomotion = true
+        self._defaultTrackName = nil
+    end
+    self:_SetStatus("Player Mirror disabled")
+    return true
+end
+
+function Engine:SetPlayerMirrorEnabled(enabled)
+    if type(enabled) ~= "boolean" then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "enabled must be a boolean")
+    end
+    if enabled then
+        return self:StartPlayerMirror()
+    end
+    return self:StopPlayerMirror(true)
+end
+
+function Engine:StartMirror()
+    self._autoLocomotion = true
+    self.config.animations.enabled = true
+    return self:ResumeDefaultAnimations()
+end
+
+function Engine:StopMirror()
+    self._autoLocomotion = false
+    self:_StopNativeTracks(0.1)
+    if self._playerMirrorEnabled then
+        self:StopPlayerMirror(false)
+    end
+    return true
+end
+
+-- Unified update scheduler --------------------------------------------------
+
+function Engine:_GetMirroredPose()
+    if not self._playerMirrorEnabled or not self._sourceMotors then
+        return nil
+    end
+
+    local mirrored = {}
+    for _, motorName in ipairs(MOTOR_ORDER) do
+        local sourceRecord = self._sourceMotors[motorName]
+        local targetMotor = self._motors[motorName]
+        local sourceMotor = sourceRecord and sourceRecord.motor
+        if sourceMotor and sourceMotor.Parent and sourceMotor.Part0 and sourceMotor.Part1
+            and targetMotor and targetMotor.Parent then
+            local neutral = sourceRecord.baseC0 * sourceRecord.baseC1:Inverse()
+            local current = sourceMotor.C0 * sourceMotor.Transform * sourceMotor.C1:Inverse()
+            local sourceDelta = current * neutral:Inverse()
+            local targetDelta = targetMotor.C0:Inverse() * sourceDelta * targetMotor.C0
+
+            if motorName == "RootJoint" then
+                local position = targetDelta.Position
+                local limit = math.max(0, tonumber(self.config.mirror.rootTranslationLimit) or 0.65)
+                if position.Magnitude > limit then
+                    targetDelta = CFrame.new(position.Unit * limit) * targetDelta.Rotation
+                end
+            end
+            mirrored[motorName] = targetDelta
+        end
+    end
+    return mirrored
+end
+
+function Engine:_UpdateMotorTransforms()
+    local mirroredPose = self:_GetMirroredPose()
+    local orderedLayers = self._orderedLayers
+
+    for _, motorName in ipairs(MOTOR_ORDER) do
+        local motor = self._motors[motorName]
+        if motor and motor.Parent then
+            local current = motor.Transform
+            local previous = self._lastApplied[motorName]
+            local base = current
+
+            -- Animator may not write every frame. When our previous output is
+            -- still present, recover the original pre-overlay pose instead of
+            -- feeding the old overlay back into itself.
+            if previous and current == previous.applied then
+                base = previous.base
+            end
+            if mirroredPose and mirroredPose[motorName] then
+                base = mirroredPose[motorName]
+            end
+
+            local output = base
+            local hasOverlay = false
+            for _, layer in ipairs(orderedLayers) do
+                local transform = layer.transforms[motorName]
+                local weight = layer.weight * (layer.motorWeights[motorName] or 1)
+                if layer.enabled ~= false and transform and weight > 0 then
+                    hasOverlay = true
+                    weight = math.clamp(weight, 0, 1)
+                    if layer.mode == "add" then
+                        output = output * IDENTITY:Lerp(transform, weight)
+                    elseif layer.mode == "pre" then
+                        output = IDENTITY:Lerp(transform, weight) * output
+                    elseif layer.mode == "replace" then
+                        output = IDENTITY:Lerp(transform, weight)
+                    else
+                        output = output:Lerp(transform, weight)
+                    end
+                end
+            end
+
+            if mirroredPose or hasOverlay then
+                motor.Transform = output
+                self._lastApplied[motorName] = { base = base, applied = output }
+            else
+                if previous and current == previous.applied then
+                    motor.Transform = previous.base
+                end
+                self._lastApplied[motorName] = nil
+            end
+        else
+            self._lastApplied[motorName] = nil
+        end
+    end
+end
+
+function Engine:_Update(dt)
+    if not self:IsReady() then
+        return
+    end
+    dt = math.clamp(tonumber(dt) or (1 / 60), 0, 0.1)
+
+    self:_UpdateProceduralAnimations(dt)
+    self:_UpdateLayerTransitions(dt)
+    self:_UpdateToolHold(dt)
+
+    self._locomotionAccumulator += dt
+    local locomotionInterval = math.max(0.03, tonumber(self.config.animations.locomotionInterval) or 0.12)
+    if self._locomotionAccumulator >= locomotionInterval then
+        local elapsed = self._locomotionAccumulator
+        self._locomotionAccumulator = 0
+        self:_UpdateLocomotion(elapsed)
+    end
+
+    self:_UpdateMotorTransforms()
+    self:_UpdateBindingGoals()
+end
+
+-- Lifecycle Manager --------------------------------------------------------
+
+function Engine:_ConnectHumanoidDeath()
+    self:_Disconnect(self._humanoidDiedConnection)
+    if not self._humanoid then
+        return
+    end
+    self._humanoidDiedConnection = self:_Connect(self._humanoid.Died, function()
+        if not self._started then
             return
         end
-        local ok, playing = pcall(function() return sourceTrack.IsPlaying end)
-        if not ok or not playing then return end
-
-        local record = { sourceTrack = sourceTrack }
-        Engine._mirroredSourceTracks[sourceTrack] = record
-        record.stoppedConnection = sourceTrack.Stopped:Connect(function()
-            local current = Engine._mirroredSourceTracks[sourceTrack]
-            if current == record then
-                safeDisconnect(record.stoppedConnection)
-                Engine._mirroredSourceTracks[sourceTrack] = nil
-            end
-        end)
-    end
-
-    local function isOwnAnimator(animator)
-        return animator == Engine.animator
-            or (Engine.rig and animator and animator:IsDescendantOf(Engine.rig))
-    end
-
-    local function getSourceAnimators(sourceCharacter)
-        local result, seen = {}, {}
-        local humanoid = sourceCharacter:FindFirstChildOfClass("Humanoid")
-        local mainAnimator = humanoid and humanoid:FindFirstChildOfClass("Animator")
-        if mainAnimator then
-            table.insert(result, mainAnimator)
-            seen[mainAnimator] = true
-        end
-        for _, descendant in ipairs(sourceCharacter:GetDescendants()) do
-            if descendant:IsA("Animator") and not seen[descendant] and not isOwnAnimator(descendant) then
-                table.insert(result, descendant)
-                seen[descendant] = true
-            end
-        end
-        return result
-    end
-
-    local function hookSourceAnimator(sourceAnimator, sourceCharacter)
-        if not sourceAnimator or not sourceAnimator:IsA("Animator") or isOwnAnimator(sourceAnimator) then
-            return false
-        end
-        if Engine._sourceAnimatorConnections[sourceAnimator] then return true end
-
-        local ok, connection = pcall(function()
-            return sourceAnimator.AnimationPlayed:Connect(function(sourceTrack)
-                if not Engine.playerMirrorEnabled or character ~= sourceCharacter then return end
-                task.defer(function()
-                    if Engine.playerMirrorEnabled and character == sourceCharacter then
-                        registerSourceTrack(sourceTrack)
-                    end
-                end)
-            end)
-        end)
-        if not ok or not connection then return false end
-
-        Engine._sourceAnimatorConnections[sourceAnimator] = connection
-        Engine.playerMirrorDebug.animatorCount += 1
-        local tracksOk, tracks = pcall(function() return sourceAnimator:GetPlayingAnimationTracks() end)
-        if tracksOk and tracks then
-            for _, track in ipairs(tracks) do registerSourceTrack(track) end
-        end
-        return true
-    end
-
-    function Engine:StopPlayerMirror(resumeNative)
-        local wasEnabled = self.playerMirrorEnabled
-        self.playerMirrorEnabled = false
-
-        safeDisconnect(self._mirrorConnection)
-        self._mirrorConnection = nil
-        safeDisconnect(self._characterDescendantConnection)
-        self._characterDescendantConnection = nil
-        for animator, connection in pairs(self._sourceAnimatorConnections) do
-            safeDisconnect(connection)
-            self._sourceAnimatorConnections[animator] = nil
-        end
-        for track, record in pairs(self._mirroredSourceTracks) do
-            safeDisconnect(record.stoppedConnection)
-            self._mirroredSourceTracks[track] = nil
-        end
-
-        self._sourceMotorMap = nil
-        self.playerMirrorDebug = { animatorCount = 0, trackCount = 0 }
-        if wasEnabled then
-            for _, motor in pairs(self.motors) do
-                if motor and motor.Parent then motor.Transform = CFrame.identity end
-            end
-        end
-
-        if resumeNative ~= false and wasEnabled then
-            self.autoMirror = true
-            self.nativeTrackName = nil
-        end
-        return true
-    end
-
-    function Engine:StartPlayerMirror()
-        if self.playerMirrorEnabled then return true end
-        local valid, validationError = validateR6Character(character)
-        if not valid then return false, validationError end
-        local ready, readyError = self:EnsureAllParts()
-        if not ready then return false, readyError end
-
-        local sourceCharacter = character
-        local humanoid = getHumanoid()
-        if not humanoid then return false, "У персонажа не найден Humanoid" end
-        local animators = getSourceAnimators(sourceCharacter)
-        if #animators == 0 then
-            return false, "На персонаже не найден Animator"
-        end
-
-        stopNativeTracks(0.08)
-        self.autoMirror = false
-        self.playerMirrorEnabled = true
-        self.playerMirrorDebug = { animatorCount = 0, trackCount = 0 }
-        self._mirroredSourceTracks = {}
-        self._sourceAnimatorConnections = {}
-        self._toolPoseAlpha = 0
-        local sourceMap, sourceMapError = buildSourceMotorMap(sourceCharacter)
-        if not sourceMap then
-            self.playerMirrorEnabled = false
-            self.autoMirror = true
-            return false, sourceMapError
-        end
-        self._sourceMotorMap = sourceMap
-
-        for _, animator in ipairs(animators) do
-            hookSourceAnimator(animator, sourceCharacter)
-        end
-
-        self._characterDescendantConnection = sourceCharacter.DescendantAdded:Connect(function(descendant)
-            if descendant:IsA("Animator") and self.playerMirrorEnabled then
-                hookSourceAnimator(descendant, sourceCharacter)
-            elseif descendant:IsA("Motor6D") and self.playerMirrorEnabled then
-                -- New accessory motors are not copied, but a rebuilt character rig is.
-                self._sourceMotorMap = buildSourceMotorMap(sourceCharacter)
-            end
-        end)
-
-        self._mirrorConnection = RunService.PreSimulation:Connect(function()
-            if not self.playerMirrorEnabled or character ~= sourceCharacter then return end
-
-            local activeTracks = 0
-            for animator in pairs(self._sourceAnimatorConnections) do
-                if animator and animator.Parent then
-                    local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
-                    if ok and tracks then
-                        for _, track in ipairs(tracks) do
-                            if track.IsPlaying then
-                                activeTracks += 1
-                                registerSourceTrack(track)
-                            end
-                        end
-                    end
-                end
-            end
-
-            local sourceMap = self._sourceMotorMap
-            for targetName, targetMotor in pairs(self.motors) do
-                if targetMotor and targetMotor.Parent then
-                    local sourceRecord = sourceMap and sourceMap[targetName]
-                    if sourceRecord then
-                        targetMotor.Transform = readMirroredMotorPose(
-                            sourceRecord, targetMotor, targetName == "RootJoint"
-                        )
-                    else
-                        targetMotor.Transform = CFrame.identity
-                    end
-                end
-            end
-
-            if config.mirror.copyToolPose then
-                if characterHasEquippedTool(sourceCharacter) then
-                    self._toolPoseAlpha = math.min(1, self._toolPoseAlpha + 0.04)
-                else
-                    self._toolPoseAlpha = math.max(0, self._toolPoseAlpha - 0.06)
-                end
-                local rightShoulder = self.motors["Right Shoulder"]
-                if rightShoulder and rightShoulder.Parent and self._toolPoseAlpha > 0 then
-                    local pose = rightShoulder.Transform
-                    local _, angle = pose.Rotation:ToAxisAngle()
-                    if math.abs(angle) < math.rad(50) then
-                        rightShoulder.Transform = pose:Lerp(
-                            pose * getToolHoldOffset(rightShoulder), self._toolPoseAlpha
-                        )
-                    end
-                end
-            end
-            self.playerMirrorDebug.trackCount = activeTracks
-        end)
-
-        self._lastMirrorCharacter = sourceCharacter
-        if self._motorControlConnection then
-            safeDisconnect(self._motorControlConnection)
-            self._motorControlConnection = nil
-        end
-        if next(self._motorOverrides) ~= nil then self:StartMotorControlLoop() end
-        return true
-    end
-
-    function Engine:SetPlayerMirrorEnabled(enabled)
-        if enabled then return self:StartPlayerMirror() end
-        return self:StopPlayerMirror(true)
-    end
-
-    -- Keep the original FakeRig tool-hold pose behavior when player mirroring
-    -- is disabled. The base pose is snapshotted once so the offset never compounds.
-    function Engine:StartToolPoseLoop()
-        safeDisconnect(self._toolPoseConnection)
-        self._toolPoseConnection = RunService.PreSimulation:Connect(function(dt)
-            if not self._started or self.playerMirrorEnabled then
-                self._toolPoseBaseTransform = nil
-                self._toolPoseAlpha = 0
-                return
-            end
-
-            local rightShoulder = self.motors["Right Shoulder"]
-            if not rightShoulder or not rightShoulder.Parent then return end
-
-            local equipped = characterHasEquippedTool(character)
-            if equipped and not self._toolPoseBaseTransform then
-                self._toolPoseBaseTransform = rightShoulder.Transform
-            end
-
-            local deltaTime = math.clamp(dt or (1 / 60), 0, 0.1)
-            if equipped then
-                self._toolPoseAlpha = math.min(1, (self._toolPoseAlpha or 0) + deltaTime * 8)
-            else
-                self._toolPoseAlpha = math.max(0, (self._toolPoseAlpha or 0) - deltaTime * 12)
-            end
-
-            local basePose = self._toolPoseBaseTransform
-            if basePose then
-                local holdOffset = getToolHoldOffset(rightShoulder)
-                rightShoulder.Transform = basePose:Lerp(basePose * holdOffset, self._toolPoseAlpha)
-                if not equipped and self._toolPoseAlpha <= 0 then
-                    self._toolPoseBaseTransform = nil
-                end
-            end
-        end)
-        return true
-    end
-
-    function Engine:StopToolPoseLoop()
-        safeDisconnect(self._toolPoseConnection)
-        self._toolPoseConnection = nil
-        self._toolPoseBaseTransform = nil
-        self._toolPoseAlpha = 0
-        return true
-    end
-
-    ------------------------------------------------------------------------
-    -- SIMULATION RADIUS (OPTIONAL EXECUTOR COMPATIBILITY)
-    ------------------------------------------------------------------------
-    function Engine:StartSimulationRadius()
-        -- This symbol exists only in some executor environments, not Roblox's normal API.
-        local shp = sethiddenproperty
-        if type(shp) ~= "function" then
-            return false, "sethiddenproperty недоступен в этом окружении"
-        end
-        if self._simulationRadiusEnabled then return true end
-
-        self._simulationRadiusEnabled = true
-        self._simulationRadiusGeneration += 1
-        local generation = self._simulationRadiusGeneration
-        local interval = math.max(0.1, tonumber(config.simulationRadius.interval) or 0.75)
-
-        task.spawn(function()
-            while self._simulationRadiusEnabled and generation == self._simulationRadiusGeneration do
-                pcall(function()
-                    shp(player, "SimulationRadius", math.huge)
-                    shp(player, "MaxSimulationRadius", math.huge)
-                end)
-                task.wait(interval)
-            end
-        end)
-        return true
-    end
-
-    function Engine:StopSimulationRadius()
-        self._simulationRadiusEnabled = false
-        self._simulationRadiusGeneration += 1
-        return true
-    end
-
-    ------------------------------------------------------------------------
-    -- HIGH-LEVEL HELPERS + LOW-LEVEL ACCESSORS
-    ------------------------------------------------------------------------
-    function Engine:GetPart(partName)
-        if partName == "Torso" then return self.fakeTorso end
-        if partName == "Head" then return self.fakeHead end
-        return self.parts[partName]
-    end
-
-    local MOTOR_ALIASES = {
-        Root = "RootJoint", Torso = "RootJoint", RootJoint = "RootJoint",
-        Head = "Neck", Neck = "Neck",
-        RightArm = "Right Shoulder", RightShoulder = "Right Shoulder",
-        ["Right Shoulder"] = "Right Shoulder",
-        LeftArm = "Left Shoulder", LeftShoulder = "Left Shoulder",
-        ["Left Shoulder"] = "Left Shoulder",
-        RightLeg = "Right Hip", RightHip = "Right Hip", ["Right Hip"] = "Right Hip",
-        LeftLeg = "Left Hip", LeftHip = "Left Hip", ["Left Hip"] = "Left Hip",
-    }
-
-    local MOTOR_ORDER = {
-        "RootJoint", "Neck", "Right Shoulder", "Left Shoulder", "Right Hip", "Left Hip",
-    }
-
-    local function resolveMotorName(nameOrMotor)
-        if typeof(nameOrMotor) == "Instance" and nameOrMotor:IsA("Motor6D") then
-            for name, motor in pairs(Engine.motors) do
-                if motor == nameOrMotor then return name end
-            end
-            return nameOrMotor.Name
-        end
-        if type(nameOrMotor) ~= "string" then return nil end
-        return MOTOR_ALIASES[nameOrMotor] or JOINT[nameOrMotor] or nameOrMotor
-    end
-
-    function Engine:GetMotor(nameOrPartName)
-        local key = resolveMotorName(nameOrPartName)
-        return key and self.motors[key] or nil
-    end
-
-    function Engine:GetMotors()
-        return self.motors -- live map; direct low-level edits are intentionally possible
-    end
-
-    function Engine:GetMotorNames()
-        local result = {}
-        for _, name in ipairs(MOTOR_ORDER) do
-            if self.motors[name] then table.insert(result, name) end
-        end
-        return result
-    end
-
-    function Engine:GetMotorPose(nameOrMotor)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor then return nil, "Motor6D not found: " .. tostring(nameOrMotor) end
-        return {
-            Name = motor.Name,
-            Transform = motor.Transform,
-            C0 = motor.C0,
-            C1 = motor.C1,
-            Enabled = motor.Enabled,
-        }
-    end
-
-    -- World-space Part1 frame implied by the Motor6D equation:
-    -- Part1 = Part0 * C0 * Transform * inverse(C1).
-    function Engine:GetMotorWorldCFrame(nameOrMotor)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor or not motor.Part0 or not motor.Part1 then
-            return nil, "Motor6D or one of its connected parts is missing"
-        end
-        return motor.Part0.CFrame * motor.C0 * motor.Transform * motor.C1:Inverse()
-    end
-
-    -- Solve Transform for a desired Part1 world frame without changing C0/C1.
-    function Engine:SetMotorWorldCFrame(nameOrMotor, worldCFrame, options)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor or not motor.Part0 or not motor.Part1 then
-            return false, "Motor6D or one of its connected parts is missing"
-        end
-        if typeof(worldCFrame) ~= "CFrame" then return false, "worldCFrame must be a CFrame" end
-        local transform = motor.C0:Inverse()
-            * motor.Part0.CFrame:ToObjectSpace(worldCFrame)
-            * motor.C1
-        return self:SetMotorTransform(nameOrMotor, transform, options)
-    end
-
-    function Engine:GetMotorAngles(nameOrMotor, degrees)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor then return nil, "Motor6D not found" end
-        local x, y, z = motor.Transform:ToOrientation()
-        if degrees ~= false then return math.deg(x), math.deg(y), math.deg(z) end
-        return x, y, z
-    end
-
-    local function smoothAlpha(alpha, enabled)
-        alpha = math.clamp(alpha, 0, 1)
-        if not enabled then return alpha end
-        return alpha * alpha * (3 - 2 * alpha)
-    end
-
-    function Engine:StartMotorControlLoop()
-        if self._motorControlConnection then return true end
-        if config.motorControl.enabled == false then
-            return false, "motorControl.enabled is false"
-        end
-        self._motorControlConnection = RunService.PreSimulation:Connect(function(dt)
-            if not self._started or self._destroying then return end
-            local delta = math.clamp(tonumber(dt) or (1 / 60), 0, 0.1)
-            for motorName, record in pairs(self._motorOverrides) do
-                local motor = self.motors[motorName]
-                if not motor or not motor.Parent then
-                    self._motorOverrides[motorName] = nil
-                    self._lastMotorApplied[motorName] = nil
-                else
-                    if record.duration > 0 and record.elapsed < record.duration then
-                        record.elapsed = math.min(record.duration, record.elapsed + delta)
-                        local alpha = record.elapsed / record.duration
-                        alpha = smoothAlpha(alpha, config.motorControl.smoothTweens)
-                        record.value = record.from:Lerp(record.target, alpha)
-                    else
-                        record.value = record.target
-                    end
-
-                    local current = motor.Transform
-                    local previous = self._lastMotorApplied[motorName]
-                    local base = current
-                    -- If Animator/Mirror did not write a new pose this frame,
-                    -- recover the pre-overlay base to avoid compounding offsets.
-                    if previous and current == previous.applied then
-                        base = previous.base
-                    end
-
-                    local weight = math.clamp(tonumber(record.weight) or 1, 0, 1)
-                    local weighted = CFrame.identity:Lerp(record.value, weight)
-                    local output
-                    if record.mode == "add" then
-                        output = base * weighted
-                    elseif record.mode == "pre" then
-                        output = weighted * base
-                    elseif record.mode == "replace" then
-                        output = weighted
-                    else -- override: blend base pose toward an exact target Transform
-                        output = base:Lerp(record.value, weight)
-                    end
-                    motor.Transform = output
-                    self._lastMotorApplied[motorName] = { base = base, applied = output }
-                end
-            end
-        end)
-        return true
-    end
-
-    function Engine:StopMotorControlLoop(clearOverrides)
-        safeDisconnect(self._motorControlConnection)
-        self._motorControlConnection = nil
-        if clearOverrides then self:ClearMotorOverrides() end
-        return true
-    end
-
-    -- Set an exact Transform or a layered offset. options:
-    --   mode="override" | "add" | "pre" | "replace"
-    --   weight=0..1, duration=seconds, smooth=true/false
-    function Engine:SetMotorTransform(nameOrMotor, transform, options)
-        local name = resolveMotorName(nameOrMotor)
-        local motor = name and self.motors[name]
-        if not motor then return false, "Motor6D not found: " .. tostring(nameOrMotor) end
-        if typeof(transform) ~= "CFrame" then return false, "Transform must be a CFrame" end
-        options = options or {}
-        local mode = options.mode or config.motorControl.defaultMode or "override"
-        if mode ~= "override" and mode ~= "add" and mode ~= "pre" and mode ~= "replace" then
-            return false, "Unknown motor mode: " .. tostring(mode)
-        end
-        local previous = self._motorOverrides[name]
-        local fromValue
-        if previous then
-            fromValue = previous.value
-        elseif mode == "add" or mode == "pre" or mode == "replace" then
-            fromValue = CFrame.identity
+        self._state = self.config.autoRespawn and "waiting_for_respawn" or "stopped"
+        self:_CleanupCharacterResources()
+        if self.config.autoRespawn then
+            self:_SetStatus("Character died; waiting for CharacterAdded")
         else
-            fromValue = motor.Transform
+            self:Stop()
         end
-        local duration = math.max(0, tonumber(options.duration or config.motorControl.defaultDuration) or 0)
-        self._motorOverrides[name] = {
-            mode = mode,
-            from = fromValue,
-            value = fromValue,
-            target = transform,
-            elapsed = 0,
-            duration = duration,
-            weight = math.clamp(tonumber(options.weight or config.motorControl.defaultWeight) or 1, 0, 1),
-        }
-        self:StartMotorControlLoop()
-        return true, motor
+    end)
+end
+
+function Engine:_InitializeCharacter(model, timeout, generation)
+    local readyCharacter, waitError = self:_WaitForCharacter(timeout or self.config.waitTimeout, model)
+    if not readyCharacter then
+        return false, waitError
+    end
+    if generation and generation ~= self._generation then
+        return false, makeError(ERROR_CODES.INVALID_RIG, "Character initialization was superseded by a newer respawn")
     end
 
-    function Engine:OffsetMotor(nameOrMotor, offset, options)
-        options = options or {}
-        local mode = options.mode or "add"
-        local merged = {}
-        for key, value in pairs(options) do merged[key] = value end
-        merged.mode = mode
-        return self:SetMotorTransform(nameOrMotor, offset, merged)
+    self._character = readyCharacter
+    self.character = readyCharacter
+    self._humanoid = readyCharacter:FindFirstChildOfClass("Humanoid")
+
+    local ok, rigError = self:_EnsureAllParts()
+    if not ok then
+        return false, rigError
     end
 
-    function Engine:SetMotorAngles(nameOrMotor, x, y, z, options)
-        options = options or {}
-        local degrees = options.degrees ~= false
-        if degrees then x, y, z = math.rad(x or 0), math.rad(y or 0), math.rad(z or 0) end
-        local transform = CFrame.Angles(x or 0, y or 0, z or 0)
-        return self:SetMotorTransform(nameOrMotor, transform, options)
+    self._state = self._started and "running" or "initialized"
+    self:_SetStatus("R6 FakeRig initialized")
+    return true
+end
+
+function Engine:Initialize(characterOrOptions, timeout)
+    if self._shutdown then
+        return fail(ERROR_CODES.RESOURCE_DESTROYED, "This engine instance has been shut down")
+    end
+    if self._started then
+        return fail(ERROR_CODES.INVALID_ARGUMENT, "Stop the engine before manually reinitializing its character")
     end
 
-    function Engine:SetMotorsTransform(transformMap, options)
-        if type(transformMap) ~= "table" then return false, "transformMap must be a table" end
-        local results, allOk = {}, true
-        for name, transform in pairs(transformMap) do
-            local ok, result = self:SetMotorTransform(name, transform, options)
-            results[name] = { ok = ok, result = result }
-            if not ok then allOk = false end
-        end
-        return allOk, results
+    local model = nil
+    if typeof(characterOrOptions) == "Instance" and characterOrOptions:IsA("Model") then
+        model = characterOrOptions
+    elseif type(characterOrOptions) == "table" then
+        model = characterOrOptions.character
+        timeout = characterOrOptions.timeout or timeout
     end
 
-    -- Values may be {x,y,z} or {x=...,y=...,z=...}; degrees default to true.
-    function Engine:SetMotorsAngles(angleMap, options)
-        if type(angleMap) ~= "table" then return false, "angleMap must be a table" end
-        options = options or {}
-        local results, allOk = {}, true
-        for name, angles in pairs(angleMap) do
-            local x, y, z
-            if type(angles) == "table" then
-                x = angles.x or angles[1] or 0
-                y = angles.y or angles[2] or 0
-                z = angles.z or angles[3] or 0
-            else
-                allOk = false
-                results[name] = { ok = false, result = "angles must be a table" }
-            end
-            if x ~= nil then
-                local ok, result = self:SetMotorAngles(name, x, y, z, options)
-                results[name] = { ok = ok, result = result }
-                if not ok then allOk = false end
-            end
-        end
-        return allOk, results
+    if self._rig and self._character ~= (model or localPlayer.Character) then
+        self:_CleanupCharacterResources()
     end
-
-    function Engine:ResetMotors(names, options)
-        if type(names) == "string" then names = { names } end
-        if type(names) ~= "table" then return false, "names must be a string or array" end
-        local results = {}
-        for _, name in ipairs(names) do results[name] = self:ResetMotor(name, options) end
-        return true, results
-    end
-
-    function Engine:ForEachMotor(callback)
-        assert(type(callback) == "function", "callback must be a function")
-        for _, name in ipairs(MOTOR_ORDER) do
-            local motor = self.motors[name]
-            if motor then callback(motor, name, self.parts) end
-        end
+    if self._rig and self._rig.Parent and self._character == (model or localPlayer.Character) then
+        self._state = "initialized"
         return true
     end
 
-    function Engine:MoveMotor(nameOrMotor, x, y, z, options)
-        options = options or {}
-        local merged = {}
-        for key, value in pairs(options) do merged[key] = value end
-        if merged.mode == nil then merged.mode = "add" end
-        return self:SetMotorTransform(nameOrMotor, CFrame.new(x or 0, y or 0, z or 0), merged)
+    local ok, result = self:_InitializeCharacter(model, timeout)
+    if not ok then
+        self:_CleanupCharacterResources()
+        self._state = "stopped"
+        return false, result
+    end
+    return true, self._rig
+end
+
+function Engine:_HandleCharacterAdded(newCharacter, generation)
+    if not self._started or self._shutdown then
+        return
+    end
+    -- With autoRespawn disabled, CharacterAdded is still observed once when
+    -- Start() was called before the first character existed. Later respawns
+    -- are intentionally ignored because Died stops the engine.
+    if not self.config.autoRespawn and self._character then
+        return
+    end
+    self:_EnsureScheduler()
+    self._state = "initializing"
+    self:_CleanupCharacterResources()
+
+    local ok, result = self:_InitializeCharacter(newCharacter, self.config.waitTimeout, generation)
+    if generation ~= self._generation or not self._started or self._shutdown then
+        return
+    end
+    if not ok then
+        self:_CleanupCharacterResources()
+        self._state = "waiting_for_respawn"
+        self:_Warn("Respawn initialization failed: " .. tostring(result.message))
+        return
     end
 
-    function Engine:SetMotorC0(nameOrMotor, cframe)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor then return false, "Motor6D not found" end
-        if typeof(cframe) ~= "CFrame" then return false, "C0 must be a CFrame" end
-        motor.C0 = cframe
-        return true, motor
+    self._state = "running"
+    self._started = true
+    self._autoLocomotion = true
+    self._locomotionAccumulator = 0
+    self:LoadDefaultAnimations()
+    self:_ConnectHumanoidDeath()
+    if self.config.tools.enabled then
+        self:CreateSelectionTools()
     end
-
-    function Engine:SetMotorC1(nameOrMotor, cframe)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor then return false, "Motor6D not found" end
-        if typeof(cframe) ~= "CFrame" then return false, "C1 must be a CFrame" end
-        motor.C1 = cframe
-        return true, motor
-    end
-
-    function Engine:OffsetMotorC0(nameOrMotor, offset)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor then return false, "Motor6D not found" end
-        if typeof(offset) ~= "CFrame" then return false, "Offset must be a CFrame" end
-        motor.C0 = motor.C0 * offset
-        return true, motor
-    end
-
-    function Engine:OffsetMotorC1(nameOrMotor, offset)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor then return false, "Motor6D not found" end
-        if typeof(offset) ~= "CFrame" then return false, "Offset must be a CFrame" end
-        motor.C1 = motor.C1 * offset
-        return true, motor
-    end
-
-    function Engine:SetMotorEnabled(nameOrMotor, enabled)
-        local motor = self:GetMotor(nameOrMotor)
-        if not motor then return false, "Motor6D not found" end
-        motor.Enabled = enabled == true
-        return true, motor
-    end
-
-    function Engine:ClearMotorOverride(nameOrMotor)
-        local name = resolveMotorName(nameOrMotor)
-        if not name then return false end
-        self._motorOverrides[name] = nil
-        self._lastMotorApplied[name] = nil
-        if next(self._motorOverrides) == nil then
-            safeDisconnect(self._motorControlConnection)
-            self._motorControlConnection = nil
+    if self.config.mirror.enabled then
+        local mirrorOk, mirrorError = self:StartPlayerMirror()
+        if not mirrorOk then
+            self:_Warn("Player Mirror could not start after respawn: " .. tostring(mirrorError.message))
         end
-        return true
+    end
+    self:_SetStatus("Rephoria Engine resumed after respawn")
+end
+
+function Engine:_EnsureScheduler()
+    if self._schedulerConnection then
+        return
+    end
+    self._schedulerConnection = self:_Connect(RunService.PreSimulation, function(dt)
+        self:_Update(dt)
+    end)
+end
+
+function Engine:Start()
+    if self._shutdown then
+        return fail(ERROR_CODES.RESOURCE_DESTROYED, "This engine instance has been shut down")
+    end
+    if self._started then
+        return true, self
     end
 
-    function Engine:ClearMotorOverrides()
-        table.clear(self._motorOverrides)
-        table.clear(self._lastMotorApplied)
-        safeDisconnect(self._motorControlConnection)
-        self._motorControlConnection = nil
-        return true
-    end
+    self._started = true
+    self._state = "initializing"
+    self._generation += 1
+    local generation = self._generation
 
-    function Engine:ResetMotor(nameOrMotor, options)
-        options = options or {}
-        local name = resolveMotorName(nameOrMotor)
-        local motor = name and self.motors[name]
-        if not motor then return false, "Motor6D not found" end
-        self:ClearMotorOverride(name)
-        motor.Transform = CFrame.identity
-        if options.restoreBind then
-            local defaults = self.motorDefaults[name]
-            if defaults then
-                motor.C0 = defaults.C0
-                motor.C1 = defaults.C1
-                motor.Enabled = defaults.Enabled
-            end
+    self:_EnsureScheduler()
+    self:_Disconnect(self._characterConnection)
+    self._characterConnection = self:_Connect(localPlayer.CharacterAdded, function(newCharacter)
+        if not self._started or self._shutdown then
+            return
         end
-        return true, motor
-    end
-
-    function Engine:ResetAllMotors(options)
-        for _, name in ipairs(MOTOR_ORDER) do self:ResetMotor(name, options) end
-        return true
-    end
-
-    function Engine:CapturePose()
-        local pose = {
-            _meta = { version = self.version, rigType = "R6", capturedAt = os.clock() },
-            motors = {},
-        }
-        for _, name in ipairs(MOTOR_ORDER) do
-            local motor = self.motors[name]
-            if motor and motor.Parent then
-                pose.motors[name] = {
-                    Transform = motor.Transform,
-                    C0 = motor.C0,
-                    C1 = motor.C1,
-                    Enabled = motor.Enabled,
-                }
-            end
+        if not self.config.autoRespawn and self._character then
+            return
         end
-        return pose
+        self._generation += 1
+        local nextGeneration = self._generation
+        task.spawn(function()
+            self:_HandleCharacterAdded(newCharacter, nextGeneration)
+        end)
+    end)
+
+    local model = localPlayer.Character or self._character
+    if not model then
+        -- CharacterAdded is already connected, so waiting here would race the
+        -- event handler and initialize the same character twice. Start remains
+        -- active; callers can use :WaitUntilReady() when they need the rig.
+        self._state = "waiting_for_respawn"
+        self:_SetStatus("Started; waiting for the first character")
+        return true, self
     end
 
-    function Engine:ApplyPose(pose, options)
-        if type(pose) ~= "table" then return false, "Pose must be a table" end
-        if pose._meta and pose._meta.rigType and pose._meta.rigType ~= "R6" then
-            return false, "Only R6 pose snapshots can be applied"
-        end
-        options = options or {}
-        local motorData = pose.motors or pose
-        local applied = 0
-        for name, data in pairs(motorData) do
-            if type(data) == "table" and data.Transform and self:GetMotor(name) then
-                local poseOptions = {}
-                for key, value in pairs(options) do poseOptions[key] = value end
-                poseOptions.mode = poseOptions.mode or "override"
-                local ok = self:SetMotorTransform(name, data.Transform, poseOptions)
-                if ok then
-                    applied += 1
-                    if options.includeBind then
-                        if data.C0 then self:SetMotorC0(name, data.C0) end
-                        if data.C1 then self:SetMotorC1(name, data.C1) end
-                    end
-                    if options.includeEnabled and data.Enabled ~= nil then
-                        self:SetMotorEnabled(name, data.Enabled)
-                    end
-                end
-            end
-        end
-        return true, applied
+    local ok, result = self:_InitializeCharacter(model, self.config.waitTimeout, generation)
+    if generation ~= self._generation or not self._started then
+        -- A CharacterAdded event superseded this initialization. Its handler
+        -- owns the new character setup; keep the single scheduler connected.
+        return true, self
     end
-
-    function Engine:BlendPose(poseA, poseB, alpha, options)
-        if type(poseA) ~= "table" or type(poseB) ~= "table" then
-            return false, "BlendPose expects two pose snapshots"
-        end
-        local a = poseA.motors or poseA
-        local b = poseB.motors or poseB
-        alpha = math.clamp(tonumber(alpha) or 0.5, 0, 1)
-        local blended = { _meta = { rigType = "R6", blended = true }, motors = {} }
-        for _, name in ipairs(MOTOR_ORDER) do
-            local left, right = a[name], b[name]
-            if left and right and left.Transform and right.Transform then
-                blended.motors[name] = { Transform = left.Transform:Lerp(right.Transform, alpha) }
-            end
-        end
-        return self:ApplyPose(blended, options)
-    end
-
-    function Engine:SavePose(name)
-        assert(type(name) == "string" and name ~= "", "Pose name must be a non-empty string")
-        self.poseLibrary[name] = self:CapturePose()
-        return self.poseLibrary[name]
-    end
-
-    function Engine:LoadPose(name, options)
-        local pose = self.poseLibrary[name]
-        if not pose then return false, "Saved pose not found: " .. tostring(name) end
-        return self:ApplyPose(pose, options)
-    end
-
-    function Engine:DeletePose(name)
-        local existed = self.poseLibrary[name] ~= nil
-        self.poseLibrary[name] = nil
-        return existed
-    end
-
-    function Engine:RefreshJointHandles()
-        local aliases = {
-            RootJoint = "RootJoint", Root = "RootJoint",
-            Neck = "Neck", Head = "Neck",
-            RightShoulder = "Right Shoulder", RightArm = "Right Shoulder",
-            ["Right Shoulder"] = "Right Shoulder",
-            LeftShoulder = "Left Shoulder", LeftArm = "Left Shoulder",
-            ["Left Shoulder"] = "Left Shoulder",
-            RightHip = "Right Hip", RightLeg = "Right Hip", ["Right Hip"] = "Right Hip",
-            LeftHip = "Left Hip", LeftLeg = "Left Hip", ["Left Hip"] = "Left Hip",
-        }
-        local handles = {}
-        for alias, canonical in pairs(aliases) do
-            local name = canonical
-            local handle = { Name = name }
-            function handle:GetMotor() return Engine:GetMotor(name) end
-            function handle:SetTransform(cf, options) return Engine:SetMotorTransform(name, cf, options) end
-            function handle:Offset(cf, options) return Engine:OffsetMotor(name, cf, options) end
-            function handle:SetAngles(x, y, z, options) return Engine:SetMotorAngles(name, x, y, z, options) end
-            function handle:SetC0(cf) return Engine:SetMotorC0(name, cf) end
-            function handle:SetC1(cf) return Engine:SetMotorC1(name, cf) end
-            function handle:Reset(options) return Engine:ResetMotor(name, options) end
-            setmetatable(handle, {
-                __index = function(_, key)
-                    if key == "motor" or key == "Motor" then return Engine:GetMotor(name) end
-                end,
-            })
-            handles[alias] = handle
-        end
-        self.Joints = handles
-        self.joints = handles
-        return handles
-    end
-
-    function Engine:GetJoint(name)
-        if not next(self.Joints) then self:RefreshJointHandles() end
-        return self.Joints[name]
-    end
-
-    function Engine:IsReady()
-        return self._started == true and self.rig ~= nil and self.rig.Parent ~= nil
-            and self.animator ~= nil and self.fakeTorso ~= nil
-    end
-
-    function Engine:GetCharacter()
-        return character
-    end
-
-    function Engine:GetRootPart()
-        return getRootPart()
-    end
-
-    function Engine:GetRig()
-        return self.rig
-    end
-
-    function Engine:GetStatus()
-        return self._lastStatus
-    end
-
-    function Engine:GetDiagnostics()
-        local attached = self:GetAttachedTargets()
-        local motorCount = 0
-        for _ in pairs(self.motors) do motorCount += 1 end
-        local toolCount = 0
-        for _, tool in ipairs(self.tools) do
-            if tool and tool.Parent then toolCount += 1 end
-        end
-        return {
-            version = self.version,
-            ready = self:IsReady(),
-            rigType = "R6",
-            playerMirrorEnabled = self.playerMirrorEnabled,
-            defaultAnimationsEnabled = config.animations.enabled,
-            currentDefaultTrack = self.nativeTrackName,
-            motorCount = motorCount,
-            attachedParts = attached,
-            selectionToolCount = toolCount,
-            activeMotorOverrides = (function()
-                local count = 0
-                for _ in pairs(self._motorOverrides) do count += 1 end
-                return count
-            end)(),
-            simulationRadiusEnabled = self._simulationRadiusEnabled,
-            lastStatus = self._lastStatus,
-        }
-    end
-
-    function Engine:WaitUntilReady(timeout)
-        local deadline = os.clock() + (tonumber(timeout) or 10)
-        while os.clock() < deadline do
-            if self:IsReady() then return true end
-            if self._destroying then return false, "Engine is shutting down" end
-            task.wait()
-        end
-        if self:IsReady() then return true end
-        return false, "Timed out waiting for FakeRig"
-    end
-
-    function Engine:GetAnimator()
-        return self.animator
-    end
-
-    function Engine:GetHumanoid()
-        return getHumanoid()
-    end
-
-    function Engine:GetState(partName)
-        return self.states[partName]
-    end
-
-    function Engine:GetTrack(name)
-        return self.nativeTracks[name]
-    end
-
-    function Engine:StartMirror()
-        if self.playerMirrorEnabled then return true end
-        self.autoMirror = true
-        config.animations.enabled = true
-        self:LoadDefaultAnimations()
-        return true
-    end
-
-    function Engine:StopMirror()
-        self.autoMirror = false
-        stopNativeTracks(0.1)
-        if self.playerMirrorEnabled then self:StopPlayerMirror(false) end
-        return true
-    end
-
-    -- Lowercase compatibility wrappers accept both dot and colon calls.
-    local function methodArg(first, second)
-        return first == Engine and second or first
-    end
-
-    -- Public constant/alias maps are exposed for introspection and AI tooling.
-    Engine.MotorNames = MOTOR_ORDER
-    Engine.MotorAliases = MOTOR_ALIASES
-    Engine.IsR6Character = function(first, second)
-        local model = first == Engine and (second or character) or (first or character)
-        return validateR6Character(model)
-    end
-    Engine.isR6Character = Engine.IsR6Character
-    Engine.getMotors = function() return Engine:GetMotors() end
-    Engine.getMotorNames = function() return Engine:GetMotorNames() end
-    Engine.getMotorPose = function(first, second) return Engine:GetMotorPose(methodArg(first, second)) end
-    Engine.getMotorWorldCFrame = function(first, second) return Engine:GetMotorWorldCFrame(methodArg(first, second)) end
-    Engine.getMotorAngles = function(first, second, third)
-        if first == Engine then return Engine:GetMotorAngles(second, third) end
-        return Engine:GetMotorAngles(first, second)
-    end
-    Engine.setMotorWorldCFrame = function(first, second, third, fourth)
-        if first == Engine then return Engine:SetMotorWorldCFrame(second, third, fourth) end
-        return Engine:SetMotorWorldCFrame(first, second, third)
-    end
-    Engine.setMotorsTransform = function(first, second, third)
-        if first == Engine then return Engine:SetMotorsTransform(second, third) end
-        return Engine:SetMotorsTransform(first, second)
-    end
-    Engine.setMotorsAngles = function(first, second, third)
-        if first == Engine then return Engine:SetMotorsAngles(second, third) end
-        return Engine:SetMotorsAngles(first, second)
-    end
-    Engine.resetMotors = function(first, second, third)
-        if first == Engine then return Engine:ResetMotors(second, third) end
-        return Engine:ResetMotors(first, second)
-    end
-    Engine.setMotorTransform = function(first, second, third, fourth)
-        if first == Engine then return Engine:SetMotorTransform(second, third, fourth) end
-        return Engine:SetMotorTransform(first, second, third)
-    end
-    Engine.offsetMotor = function(first, second, third, fourth)
-        if first == Engine then return Engine:OffsetMotor(second, third, fourth) end
-        return Engine:OffsetMotor(first, second, third)
-    end
-    Engine.setMotorAngles = function(first, second, third, fourth, fifth, sixth)
-        if first == Engine then return Engine:SetMotorAngles(second, third, fourth, fifth, sixth) end
-        return Engine:SetMotorAngles(first, second, third, fourth, fifth)
-    end
-    Engine.setMotorC0 = function(first, second, third)
-        if first == Engine then return Engine:SetMotorC0(second, third) end
-        return Engine:SetMotorC0(first, second)
-    end
-    Engine.setMotorC1 = function(first, second, third)
-        if first == Engine then return Engine:SetMotorC1(second, third) end
-        return Engine:SetMotorC1(first, second)
-    end
-    Engine.resetMotor = function(first, second, third)
-        if first == Engine then return Engine:ResetMotor(second, third) end
-        return Engine:ResetMotor(first, second)
-    end
-    Engine.capturePose = function() return Engine:CapturePose() end
-    Engine.applyPose = function(first, second, third)
-        if first == Engine then return Engine:ApplyPose(second, third) end
-        return Engine:ApplyPose(first, second)
-    end
-    Engine.savePose = function(first, second)
-        return Engine:SavePose(first == Engine and second or first)
-    end
-    Engine.loadPose = function(first, second, third)
-        if first == Engine then return Engine:LoadPose(second, third) end
-        return Engine:LoadPose(first, second)
-    end
-    Engine.attachToMouseTarget = function(first, second, third)
-        if first == Engine then return Engine:AttachToMouseTarget(second, third) end
-        return Engine:AttachToMouseTarget(first, second)
-    end
-
-    Engine.getPart = function(first, second) return Engine:GetPart(methodArg(first, second)) end
-    Engine.getMotor = function(first, second) return Engine:GetMotor(methodArg(first, second)) end
-    Engine.getAnimator = function() return Engine:GetAnimator() end
-    Engine.getHumanoid = function() return Engine:GetHumanoid() end
-    Engine.ensureRig = function() return Engine:EnsureRig() end
-    Engine.ensureLimb = function(first, second) return Engine:EnsureLimb(methodArg(first, second)) end
-    Engine.ensureHead = function() return Engine:EnsureHead() end
-    Engine.attachExistingPart = function(first, second, third, fourth, fifth, sixth)
-        if first == Engine then
-            return Engine:Attach(second, third, fourth, fifth, sixth)
-        end
-        return Engine:Attach(first, second, third, fourth, fifth)
-    end
-    Engine.detachPart = function(first, second) return Engine:Detach(methodArg(first, second)) end
-    Engine.startMirror = function() return Engine:StartMirror() end
-    Engine.stopMirror = function() return Engine:StopMirror() end
-    Engine.startPlayerMirror = function() return Engine:StartPlayerMirror() end
-    Engine.stopPlayerMirror = function(first, second)
-        return Engine:StopPlayerMirror(first == Engine and second or first)
-    end
-    Engine.clearMotorOverride = function(first, second) return Engine:ClearMotorOverride(methodArg(first, second)) end
-    Engine.clearMotorOverrides = function() return Engine:ClearMotorOverrides() end
-    Engine.resetAllMotors = function(first, second) return Engine:ResetAllMotors(methodArg(first, second)) end
-    Engine.getJoint = function(first, second) return Engine:GetJoint(methodArg(first, second)) end
-    Engine.getAttachedTargets = function() return Engine:GetAttachedTargets() end
-    Engine.isReady = function() return Engine:IsReady() end
-    Engine.getDiagnostics = function() return Engine:GetDiagnostics() end
-    Engine.getStatus = function() return Engine:GetStatus() end
-    Engine.startMotorControlLoop = function() return Engine:StartMotorControlLoop() end
-    Engine.stopMotorControlLoop = function(first, second)
-        return Engine:StopMotorControlLoop(first == Engine and second or first)
-    end
-    Engine.setMotorEnabled = function(first, second, third)
-        if first == Engine then return Engine:SetMotorEnabled(second, third) end
-        return Engine:SetMotorEnabled(first, second)
-    end
-    Engine.deletePose = function(first, second) return Engine:DeletePose(first == Engine and second or first) end
-    Engine.setAlignOffsets = function(first, second, third, fourth)
-        if first == Engine then return Engine:SetAlignOffsets(second, third, fourth) end
-        return Engine:SetAlignOffsets(first, second, third)
-    end
-    Engine.setAlignProperties = function(first, second, third)
-        if first == Engine then return Engine:SetAlignProperties(second, third) end
-        return Engine:SetAlignProperties(first, second)
-    end
-    Engine.startPlayerAnimationMirror = function() return Engine:StartPlayerMirror() end
-    Engine.stopPlayerAnimationMirror = function(first, second)
-        return Engine:StopPlayerMirror(first == Engine and second or first)
-    end
-    Engine.playAnimation = function(first, second, third)
-        local animation, speed
-        if first == Engine then animation, speed = second, third else animation, speed = first, second end
-        return Engine:PlayAnimation(animation, { speed = speed })
-    end
-
-    ------------------------------------------------------------------------
-    -- INITIALIZATION / RESPAWN / SHUTDOWN
-    ------------------------------------------------------------------------
-    function Engine:_CleanupCharacter()
-        self:StopPlayerMirror(false)
-        self:StopToolPoseLoop()
-        self:StopMotorControlLoop(true)
-        self.motorDefaults = {}
-        self:StopAnimations(0)
-        destroyNativeTracks()
-        self:DetachAll()
-        self:RemoveSelectionTools()
-
-        safeDestroy(self.rig)
-        safeDestroy(self.torsoWeld)
-        self.rig = nil
-        self.fakeRootPart = nil
-        self.fakeTorso = nil
-        self.fakeHead = nil
-        self.torsoWeld = nil
-        self.animationController = nil
-        self.animator = nil
-        self.parts = {}
-        self.motors = {}
-        self.states = {}
-        self._ownedAnimations = {}
-    end
-
-    function Engine:_InitializeCharacter(newCharacter)
-        character = newCharacter or character
-        self.character = character
-
-        local valid, validationError = waitForR6Character(character, 10)
-        if not valid then return false, validationError end
-        local ok, err = self:EnsureAllParts()
-        if not ok then return false, err end
-        self.motorDefaults = {}
-        for _, motorName in ipairs(MOTOR_ORDER) do
-            local motor = self.motors[motorName]
-            if motor then
-                self.motorDefaults[motorName] = { C0 = motor.C0, C1 = motor.C1, Enabled = motor.Enabled }
-            end
-        end
-        self:RefreshJointHandles()
-        local tracksOk, tracksError = self:LoadDefaultAnimations()
-        if not tracksOk then
-            warn("[ReanimateAlignEngine] Default tracks were not loaded: " .. tostring(tracksError))
-        end
-        if config.tools.enabled then self:CreateSelectionTools() end
-        self:StartToolPoseLoop()
-
-        self.autoMirror = true
-        status("FakeRig initialized")
-        return true
-    end
-
-    function Engine:Start()
-        if self._started then return true end
-        self._started = true
-        self._destroying = false
-
-        local ok, err = self:_InitializeCharacter(character)
-        if not ok then
-            self._started = false
-            return false, err
-        end
-
-        safeDisconnect(self._heartbeatConnection)
-        self._heartbeatConnection = RunService.Heartbeat:Connect(updateNativeLocomotion)
-
-        if config.autoRespawn then
-            safeDisconnect(self._characterConnection)
-            self._characterConnection = player.CharacterAdded:Connect(function(newCharacter)
-                if not self._started or self._destroying then return end
-                self:_CleanupCharacter()
-                character = newCharacter
-                self.character = newCharacter
-                task.spawn(function()
-                    local success, message = self:_InitializeCharacter(newCharacter)
-                    if not success then warn("[ReanimateAlignEngine] Respawn init failed: " .. tostring(message)) end
-                    if config.mirror.enabled and success then
-                        self:StartPlayerMirror()
-                    end
-                end)
-            end)
-        end
-
-        if config.simulationRadius.enabled then
-            self:StartSimulationRadius()
-        end
-        if config.mirror.enabled then
-            self:StartPlayerMirror()
-        end
-        return true
-    end
-
-    function Engine:Shutdown()
-        if self._destroying then return true end
-        self._destroying = true
+    if not ok then
+        self:_CleanupCharacterResources()
         self._started = false
+        self._state = "stopped"
+        self:_Disconnect(self._schedulerConnection)
+        self:_Disconnect(self._characterConnection)
+        return false, result
+    end
 
-        safeDisconnect(self._characterConnection)
-        self._characterConnection = nil
-        safeDisconnect(self._heartbeatConnection)
-        self._heartbeatConnection = nil
-        safeDisconnect(self._characterDescendantConnection)
-        self._characterDescendantConnection = nil
+    self._state = "running"
+    self._autoLocomotion = true
+    self:LoadDefaultAnimations()
+    self:_ConnectHumanoidDeath()
 
-        self:StopSimulationRadius()
-        self:_CleanupCharacter()
-
-        if rawget(_G, "ReanimateAlignEngine") == self then
-            rawset(_G, "ReanimateAlignEngine", nil)
+    if self.config.tools.enabled then
+        self:CreateSelectionTools()
+    end
+    if self.config.mirror.enabled then
+        local mirrorOk, mirrorError = self:StartPlayerMirror()
+        if not mirrorOk then
+            self:_Warn("Player Mirror could not start: " .. tostring(mirrorError.message))
         end
-        self._destroying = false
-        status("Shutdown complete")
+    end
+
+    self:_SetStatus("Engine started")
+    return true, self
+end
+
+function Engine:_CleanupCharacterResources()
+    if self._playerMirrorEnabled then
+        self:StopPlayerMirror(false)
+    end
+
+    self:StopAnimations(0)
+    self:_DestroyDefaultTracks()
+
+    for track, record in pairs(self._externalTracks) do
+        if track and track.IsPlaying then
+            track:Stop(0)
+        end
+        self:_Disconnect(record.destroyConnection)
+        if track then
+            track:Destroy()
+        end
+        if record.animation and record.animation.Parent then
+            record.animation:Destroy()
+        end
+        self._externalTracks[track] = nil
+    end
+
+    self:RemoveSelectionTools()
+    self:DetachAllParts()
+    self:_Disconnect(self._humanoidDiedConnection)
+
+    table.clear(self._proceduralAnimations)
+    table.clear(self._layers)
+    table.clear(self._orderedLayers)
+    table.clear(self._lastApplied)
+    self._toolHoldAlpha = 0
+    self._defaultAnimator = nil
+    self._defaultTrackName = nil
+
+    self:_DestroyRig()
+    self._humanoid = nil
+    self._character = nil
+    self.character = nil
+    self._state = self._started and "waiting_for_respawn" or "stopped"
+end
+
+function Engine:Stop()
+    if self._shutdown then
+        return true
+    end
+    if not self._started and not self._rig then
+        self._state = "stopped"
         return true
     end
 
-    ------------------------------------------------------------------------
-    -- RAW ACCESS / CONFIGURATION SHORTCUTS
-    ------------------------------------------------------------------------
-    Engine.raw = {
-        getCharacter = function() return character end,
-        getPlayer = function() return player end,
-        JOINT = JOINT,
-        R6_PART_NAME = R6_PART_NAME,
-        LIMB_NAMES = LIMB_NAMES,
-        ALL_PART_NAMES = ALL_PART_NAMES,
-        RunService = RunService,
-        Players = Players,
+    self._started = false
+    self._generation += 1
+    self._rigRecoveryPending = false
+    self:_Disconnect(self._schedulerConnection)
+    self:_Disconnect(self._characterConnection)
+    self:_Disconnect(self._humanoidDiedConnection)
+    if self._playerMirrorEnabled then
+        self:StopPlayerMirror(false)
+    end
+    self:_CleanupCharacterResources()
+    self:_DisconnectAll()
+    self._state = "stopped"
+    self:_SetStatus("Engine stopped")
+    return true
+end
+
+function Engine:Restart()
+    if self._shutdown then
+        return fail(ERROR_CODES.RESOURCE_DESTROYED, "This engine instance has been shut down")
+    end
+    self:Stop()
+    return self:Start()
+end
+
+function Engine:Shutdown()
+    if self._shutdown then
+        return true
+    end
+    self:Stop()
+    self._shutdown = true
+    self._state = "shutdown"
+    self:_DisconnectAll()
+    self:_SetStatus("Shutdown complete")
+    return true
+end
+
+function Engine:WaitUntilReady(timeout)
+    local deadline = os.clock() + math.max(0, tonumber(timeout) or 10)
+    while os.clock() < deadline do
+        if self:IsReady() then
+            return true
+        end
+        if self._shutdown then
+            return fail(ERROR_CODES.RESOURCE_DESTROYED, "Engine has been shut down")
+        end
+        task.wait()
+    end
+    if self:IsReady() then
+        return true
+    end
+    return fail(ERROR_CODES.ENGINE_NOT_RUNNING, "Timed out waiting for the R6 FakeRig")
+end
+
+-- Stop and restart only touch resources owned by this engine. There is no
+-- sethiddenproperty/SimulationRadius path: it is not part of Roblox's standard
+-- client API and cannot provide a supported network-ownership guarantee.
+function Engine:StartSimulationRadius()
+    return fail(ERROR_CODES.UNSUPPORTED_API, "SimulationRadius is not a supported Roblox LocalScript API")
+end
+
+function Engine:StopSimulationRadius()
+    return true
+end
+
+-- Compatibility accessors and diagnostics ---------------------------------
+
+function Engine:GetPart(name)
+    local slot = SLOT_ALIASES[name] or name
+    if slot == "Torso" then
+        return self._fakeTorso
+    elseif slot == "Head" then
+        return self._fakeHead
+    end
+    return self._parts[slot]
+end
+
+function Engine:GetState(slot)
+    local normalized = SLOT_ALIASES[slot] or slot
+    local binding = self._bindingsBySlot[normalized]
+    if not binding then
+        return nil
+    end
+    return self:GetPartBinding(binding.part)
+end
+
+function Engine:GetTrack(name)
+    return self._nativeTracks[name]
+end
+
+function Engine:GetStats()
+    local activeConstraints = #self:GetActiveConstraints()
+    local activeAnimations = #self:GetActiveAnimations()
+    local attachedCount = 0
+    local attachmentCount = 0
+    local alignPositionCount = 0
+    local alignOrientationCount = 0
+    for part, binding in pairs(self._bindings) do
+        if part.Parent and binding.alignPosition.Parent and binding.alignOrientation.Parent then
+            attachedCount += 1
+            attachmentCount += #binding.attachments
+            if binding.alignPosition.Parent then alignPositionCount += 1 end
+            if binding.alignOrientation.Parent then alignOrientationCount += 1 end
+        end
+    end
+    local toolCount = 0
+    for _, tool in ipairs(self._tools) do
+        if tool.Parent then toolCount += 1 end
+    end
+
+    return {
+        connections = countKeys(self._connections),
+        attachedParts = attachedCount,
+        bindings = attachedCount,
+        attachments = attachmentCount,
+        alignPosition = alignPositionCount,
+        alignOrientation = alignOrientationCount,
+        constraints = activeConstraints,
+        animations = activeAnimations,
+        motors = countKeys(self._motors),
+        selectionTools = toolCount,
+        layers = countKeys(self._layers),
+        alignMode = self.config.align.mode,
     }
+end
 
-    function Engine:Configure(path, value)
-        assert(type(path) == "string", "Configure path must be a string")
-        local cursor = config
-        local keys = {}
-        for key in path:gmatch("[^%.]+") do table.insert(keys, key) end
-        assert(#keys > 0, "Configure path is empty")
-        for index = 1, #keys - 1 do
-            cursor = cursor[keys[index]]
-            assert(type(cursor) == "table", "Invalid config path: " .. path)
+function Engine:GetDiagnostics()
+    return {
+        version = self.version,
+        name = "Rephoria Engine",
+        state = self._state,
+        status = self._status,
+        ready = self:IsReady(),
+        rigType = self._character and self:IsR6Character(self._character) and "R6" or nil,
+        playerMirrorEnabled = self._playerMirrorEnabled,
+        defaultAnimationsEnabled = self.config.animations.enabled,
+        currentDefaultTrack = self._defaultTrackName,
+        attachedTargets = self:GetAttachedTargets(),
+        activeAnimations = self:GetActiveAnimations(),
+        activeConstraints = self:GetActiveConstraints(),
+        alignMode = self.config.align.mode,
+        bindings = (function()
+            local records = {}
+            for part in pairs(self._bindings) do
+                local record = self:GetPartBinding(part)
+                if record then table.insert(records, record) end
+            end
+            return records
+        end)(),
+        stats = self:GetStats(),
+        warnings = table.clone(self._warnings),
+    }
+end
+
+function Engine:GetPartNames()
+    local names = {}
+    for _, slot in ipairs(SLOT_ORDER) do
+        if self:GetPart(slot) then
+            table.insert(names, slot)
         end
-        cursor[keys[#keys]] = value
-        return true
     end
+    return names
+end
 
-    Engine._ownedAnimations = {}
+function Engine:GetConnectionCount()
+    return countKeys(self._connections)
+end
 
-    -- Keep a discoverable singleton for clean re-execution, while the returned
-    -- local variable remains the primary API handle.
-    rawset(_G, "ReanimateAlignEngine", Engine)
+function Engine:New(options)
+    return Engine.new(options)
+end
 
-    if config.autoStart then
-        local ok, err = Engine:Start()
-        if not ok then
-            warn("[ReanimateAlignEngine] Start failed: " .. tostring(err))
-        end
-    end
-
-    return Engine
-end)()
-
--- QUICK START / AI AGENT EXAMPLES
---
--- local reanimatealignengine = (function() ... end)()
---
--- Attach selected world parts (or use the six Backpack selection Tools):
---   reanimatealignengine:Attach("RightArm", workspace.Part)
---   reanimatealignengine:AttachToMouseTarget("LeftArm")
---   reanimatealignengine:Detach("RightArm")
---
--- Convenient per-joint controls (angles are degrees by default):
---   reanimatealignengine:SetMotorAngles("RightShoulder", -35, 0, 20)
---   reanimatealignengine:OffsetMotor("LeftHip", CFrame.Angles(math.rad(20),0,0))
---   reanimatealignengine.Joints.RightShoulder:SetAngles(-35, 0, 20)
---   local motor = reanimatealignengine:GetMotor("Right Shoulder")
---   motor.Transform = CFrame.identity -- raw access; Animator may overwrite this
---
--- Managed transform modes:
---   engine:SetMotorTransform("Neck", CFrame.Angles(0, math.rad(25), 0),
---       { mode="override", weight=1, duration=0.25 })
---   engine:OffsetMotor("RightArm", CFrame.Angles(math.rad(-30),0,0),
---       { mode="add", duration=0.15 })
---   engine:ResetMotor("RightArm")
---   engine:ResetAllMotors({ restoreBind = true })
---   engine:SetMotorC0("RightShoulder", CFrame.new(1, 0.5, 0))
---   engine:OffsetMotorC1("Neck", CFrame.new(0, 0.05, 0))
---
--- Pose snapshots:
---   local pose = engine:CapturePose()
---   engine:SavePose("wave")
---   engine:LoadPose("wave", { duration=0.2, mode="override" })
---   local rest = engine:CapturePose()
---   engine:BlendPose(rest, pose, 0.5, { duration=0.2 })
---
--- Player Mirror is explicitly R6 -> R6 only:
---   engine:StartPlayerMirror()
---   engine:StopPlayerMirror(true) -- resume standard FakeRig locomotion
---
--- Diagnostics / lifecycle:
---   print(engine:IsR6Character())
---   print(engine:GetMotorNames())
---   print(engine:GetAttachedTargets())
---   print(engine:GetDiagnostics())
---   engine:Shutdown()
---
--- AI AGENT CONTRACT:
---   * Validate R6 with engine:IsR6Character() before generating a pose.
---   * Use canonical motor names or documented aliases; do not guess joint names.
---   * Prefer managed SetMotor*/OffsetMotor* calls over raw Transform writes.
---   * Use mode="add" for additive gestures so locomotion remains underneath.
---   * Use mode="override" for authored full-pose keyframes.
---   * Do not change C0/C1 for ordinary animation; those are bind/pivot offsets.
---   * For batch edits use SetMotorsAngles / SetMotorsTransform / ResetMotors.
---   * For world-space targeting use GetMotorWorldCFrame / SetMotorWorldCFrame.
---   * Save a baseline with CapturePose() before applying multi-joint sequences.
---   * Clear/Reset overlays when done; call Shutdown() when unloading.
---
--- The returned local handle exposes the entire engine at high and low levels.
-
--- Return the engine so this file can be loaded with loadstring(... )().
-return reanimatealignengine
+-- Construct a single default engine instance. Use engine:New(config) when a
+-- second independent controller is genuinely needed in the same LocalScript.
+local defaultEngine = Engine.new()
+return defaultEngine
