@@ -68,11 +68,11 @@ local DEFAULT_CONFIG = {
         applyAtCenterOfMass = true,
         -- Tunable starting points, not universal physical constants. For
         -- heavier assemblies increase force/torque gradually and profile them.
-        maxForce = 100000,
-        maxTorque = 100000,
-        maxVelocity = 120,
+        maxForce = 1000000000,
+        maxTorque = 1000000000,
+        maxVelocity = 200,
         maxAngularVelocity = 90,
-        responsiveness = 100,
+        responsiveness = 200,
         allowAnchoredTargets = true,
         allowCharacterTargets = true,
         rejectFullyTransparent = true,
