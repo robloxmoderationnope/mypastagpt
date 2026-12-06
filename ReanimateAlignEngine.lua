@@ -1516,7 +1516,6 @@ local reanimatealignengine = (function()
             self._motorControlConnection = nil
         end
         if next(self._motorOverrides) ~= nil then self:StartMotorControlLoop() end
-        status("Player mirror ON: R6 → FakeRig R6")
         return true
     end
 
